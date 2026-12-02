@@ -61,6 +61,14 @@ class LedgerStore {
     });
   }
   read(key) { return this.change([key], values => ({ value: values[key] })); }
+  async keys() {
+    const db=await this.open();
+    return new Promise((resolve,reject)=>{
+      const request=db.transaction('workspaces').objectStore('workspaces').getAllKeys();
+      request.onsuccess=()=>resolve(request.result);
+      request.onerror=()=>reject(request.error);
+    });
+  }
 }
 
 export class RequestError extends Error {
@@ -198,6 +206,28 @@ function importSummary(ledger, entries) {
   return summary;
 }
 
+function restoreSummary(record, projection) {
+  if (!record) return null;
+  const {items:stored,...details}=record;
+  const result={...details,total:0,queued:0,acknowledged:0,conflicts:0,keptWindows:0,changed:0,items:[]};
+  for (const item of stored) {
+    const version=item.kind==='plan'?projection.planVersion:projection.entries[entryKey(item.id)]?.version;
+    const state=item.state==='acknowledged' && version!==item.version ? 'changed' : item.state;
+    result.total++; result[state]++;
+    result.items.push({kind:item.kind,id:item.id,label:item.label,state,version:item.version});
+  }
+  return result;
+}
+
+function undoRestorations(ledger,tombstones) {
+  const possible={...ledger.undoTombstones};
+  for(const op of ledger.queue) {
+    if(op.undoOf) possible[op.key]={version:op.baseVersion+1,mutationId:op.opId};
+    else delete possible[op.key];
+  }
+  return Object.fromEntries(Object.entries(possible).filter(([key,info])=>info.version===tombstones[key]));
+}
+
 // The server limits every write to 64 KiB. Measure UTF-8 bytes so imported
 // notes in any language fit. A repeated key or a versioned edit is a barrier.
 function* writeGroups(queue) {
@@ -205,7 +235,7 @@ function* writeGroups(queue) {
   let group = [], keys = new Set(), bytes = 40;
   for (const op of queue) {
     const create = op.key !== 'plan' && op.baseVersion === 0 && op.value !== null;
-    const size = create ? encoder.encode(JSON.stringify(op.value)).length + (op.tracked ? op.opId.length : 0) + 4 : 0;
+    const size = create ? encoder.encode(JSON.stringify(op.value)).length + (op.tracked || op.receiptId ? op.opId.length : 0) + 4 : 0;
     if (group.length && (!create || group.length >= 32 || keys.has(op.key) || bytes + size > 65536)) {
       yield group;
       group = []; keys = new Set(); bytes = 40;
@@ -231,7 +261,9 @@ export class LedgerClient {
     this.transit = Promise.resolve();
   }
   snapshot() {
-    const { entries, plan, planVersion, tombstones } = projected(this.ledger);
+    const projection=projected(this.ledger);
+    const { entries, plan, planVersion, tombstones } = projection;
+    const undoable=undoRestorations(this.ledger,tombstones);
     const conflicts = Object.entries(this.ledger.blocked).map(([id, info]) => {
       const local = id === 'plan' ? plan : entries[id] || null;
       return { id, kind: id === 'plan' ? 'plan' : 'entry', local, ...info,
@@ -241,6 +273,11 @@ export class LedgerClient {
       entries: Object.values(entries).sort((a, b) => b.date.localeCompare(a.date) || a.id.localeCompare(b.id)),
       plan, planVersion, status: this.status, pending: this.ledger.queue.length,
       workspaceId:this.scope || null,lastImport:importSummary(this.ledger,entries),
+      lastRestore:restoreSummary(this.ledger.restoreReceipts?.[this.ledger.lastRestoreId],projection),
+      manuallyDeletedIds:Object.keys(tombstones).filter(key=>!own(undoable,key)).map(key=>key.slice(6)),
+      undoRestorableIds:Object.fromEntries(Object.entries(undoable).map(([key,info])=>[key.slice(6),info.version])),
+      blockedEntryIds:Object.keys(this.ledger.blocked).filter(key=>key.startsWith('entry:')).map(key=>key.slice(6)),
+      identityMismatch:!!this.identityMismatch,
       tombstones:Object.fromEntries(Object.entries(tombstones).map(([key,version])=>[key.slice(6),version])),
       platform: this.platform, paired: this.paired, conflicts, lastSync: this.ledger.lastSync, error: this.error,
     });
@@ -269,7 +306,8 @@ export class LedgerClient {
     if (this.platform === 'android') {
       const status = await this.request('GET', '/native/status');
       this.paired = status.paired === true;
-      await this.activate(this.paired ? this.mobileScope(status.fingerprint) : meta?.scope || unbound);
+      if (this.paired) await this.activateMobile(status);
+      else await this.activate(meta?.scope || unbound);
     } else {
       let previous = null;
       try { previous = JSON.parse(this.win.sessionStorage.getItem('daymark.session')); } catch {}
@@ -318,23 +356,101 @@ export class LedgerClient {
     if (!/^[0-9a-f]{64}$/.test(hex)) throw new Error('The paired computer did not provide a valid identity.');
     return 'android:' + hex;
   }
-  async activate(scope) {
+  async activateMobile(status,{explicit=false}={}) {
+    const base=this.mobileScope(status.fingerprint);
+    const meta=await this.store.read(this.metaKey());
+    let hostId=status.hostId;
+    if (!hostId && explicit) hostId=(await this.request('GET','/api/state')).hostId;
+    if (explicit && !hostId) throw new Error('The paired computer did not identify its ledger.');
+    let scope;
+    const legacy=await this.store.read(base);
+    if (hostId) {
+      // Keep a legacy pin-only key when its previously verified identity
+      // matches. A new ledger served under the same certificate starts clean.
+      const canonical=base+':'+encodeURIComponent(hostId);
+      const keepLegacy=legacy?.hostId===hostId && (meta?.scope===base || !await this.store.read(canonical));
+      scope=keepLegacy ? base : canonical;
+    } else {
+      // An older native bridge can omit hostId while offline. Its last known
+      // workspace remains readable. Verify identity before transmitting edits.
+      const previous=meta?.scope;
+      if (previous===base || previous?.startsWith(base+':')) scope=previous;
+      else scope=legacy || (previous && previous!==unbound) ? base : unbound;
+    }
+    this.peer={fingerprint:status.fingerprint,url:status.url||'',label:status.hostLabel||''};
+    this.authorizedHost=hostId || undefined;
+    await this.activate(scope,hostId);
+  }
+  async activate(scope,hostId) {
     const metaKey = this.metaKey();
     const keys = [...new Set([scope, metaKey, ...(this.platform === 'android' ? [unbound] : [])])];
     const ledger = await this.store.change(keys, values => {
       const ledger = values[scope] || newLedger();
       const writes = { [scope]: ledger, [metaKey]: { scope } };
+      if (hostId) {
+        if (ledger.hostId && ledger.hostId!==hostId) throw new Error('The selected ledger identity changed.');
+        ledger.hostId=hostId;
+      }
+      if (this.peer && scope!==unbound) ledger.peer={...ledger.peer,...Object.fromEntries(Object.entries(this.peer).filter(([,v])=>!!v))};
       // Only never-paired records travel to the first computer. Records made
       // after unpairing belong to the old computer's retained workspace.
-      if (this.platform === 'android' && scope !== unbound && (!values[metaKey] || values[metaKey].scope === unbound) && values[unbound]) {
-        ledger.queue.push(...values[unbound].queue);
-        if (values[unbound].lastImport) ledger.lastImport=values[unbound].lastImport;
+      const draft=values[unbound];
+      const localDraft=draft && !draft.hostId && !draft.planVersion && !Object.keys(draft.entries).length &&
+        !Object.keys(draft.tombstones||{}).length && !Object.keys(draft.blocked).length;
+      if (this.platform === 'android' && hostId && scope !== unbound && values[metaKey]?.scope===unbound && localDraft) {
+        ledger.queue.push(...draft.queue);
+        if (draft.lastImport) ledger.lastImport=draft.lastImport;
+        if (draft.restoreReceipts) {
+          ledger.restoreReceipts={...ledger.restoreReceipts,...draft.restoreReceipts};
+          ledger.lastRestoreId=draft.lastRestoreId;
+        }
         writes[unbound] = null;
       }
       return { writes, value: ledger };
     });
     this.scope = scope;
     this.ledger = ledger;
+  }
+  async recoveryWorkspaces() {
+    if (this.platform!=='android') return [];
+    const keys=await this.store.keys();
+    const result=[];
+    for (const id of keys) {
+      if(typeof id!=='string' || !id.startsWith('android:') || id===this.scope) continue;
+      const ledger=await this.store.read(id);
+      if(!ledger?.entries || !Array.isArray(ledger.queue)) continue;
+      const projection=projected(ledger);
+      const entryCount=Object.keys(projection.entries).length;
+      if (!entryCount && !ledger.queue.length && !projection.planVersion && !Object.keys(projection.tombstones).length &&
+        !Object.keys(ledger.blocked).length && !ledger.lastImport && !ledger.lastRestoreId) continue;
+      result.push({id,hostId:ledger.hostId||null,label:ledger.peer?.label || ledger.peer?.url || (id===unbound?'Unpaired phone ledger':'Previous Windows ledger'),
+        url:ledger.peer?.url || null,lastSync:ledger.lastSync,entryCount,pending:ledger.queue.length,conflicts:Object.keys(ledger.blocked).length});
+    }
+    return result.sort((a,b)=>(b.lastSync||'').localeCompare(a.lastSync||''));
+  }
+  async exportRecovery(id) {
+    if(this.platform!=='android' || typeof id!=='string' || !id.startsWith('android:')) throw new Error('Choose a saved phone workspace.');
+    const ledger=await this.store.read(id);
+    if(!ledger?.entries || !Array.isArray(ledger.queue)) throw new Error('This workspace is no longer available.');
+    const current={...ledger.entries};
+    let plan=ledger.plan;
+    const pendingOperations=ledger.queue.map(op=>{
+      const isPlan=op.key==='plan';
+      const captured=own(op,'before');
+      const before=captured?op.before:isPlan?plan:current[op.key]||null;
+      const operation=isPlan?'plan':op.value===null?'delete':op.restore?'restore':op.baseVersion===0?'create':'update';
+      if(isPlan) plan={...plan,...op.value};
+      else if(op.value===null) delete current[op.key];
+      else current[op.key]={...op.value,version:op.baseVersion+1};
+      return {operation,id:isPlan?'plan':op.key.slice(6),opId:op.opId,baseVersion:op.baseVersion,before,
+        beforeSource:captured?'recorded-at-edit':'reconstructed-from-local-cache',value:op.value,
+        ...(op.undoOf?{undoOf:op.undoOf}:{}),...(op.restoreOf?{restoreOf:op.restoreOf}:{}),...(op.receiptId?{restoreReceipt:op.receiptId}:{})};
+    });
+    const projection=projected(ledger);
+    return clone({format:'daymark-workspace-recovery',version:1,createdAt:new Date().toISOString(),workspaceId:id,
+      hostId:ledger.hostId||null,lastSync:ledger.lastSync,hostLabel:ledger.peer?.label||null,url:ledger.peer?.url||null,
+      entries:Object.values(projection.entries),plan:projection.plan,planVersion:projection.planVersion,pendingOperations,
+      conflicts:ledger.blocked,tombstones:Object.fromEntries(Object.entries(projection.tombstones).map(([key,version])=>[key.slice(6),version]))});
   }
   async refreshCache() {
     const scope = this.scope;
@@ -360,7 +476,9 @@ export class LedgerClient {
       if (expected !== undefined && expected !== baseVersion) throw new Error('This item changed. Reopen it to edit the latest version.');
       if (value === null && !baseVersion) throw new Error('This transaction was already removed.');
       if (key==='plan') value=validatePlan({...current.plan,...value});
-      ledger.queue.push({ opId: this.uuid(), key, value, baseVersion });
+      const op={opId:this.uuid(),key,value,baseVersion};
+      if (key==='plan' || value===null) op.before=key==='plan'?current.plan:current.entries[key];
+      ledger.queue.push(op);
       version = baseVersion + 1;
     });
     this.schedule();
@@ -378,17 +496,33 @@ export class LedgerClient {
     return totals.added+totals.restored;
   }
   async restoreEntries(inputs) { return this.queueImported(inputs,{backup:true}); }
-  async queueImported(inputs,{name,backup}) {
+  async restoreBackup(inputs,{name='Ledger backup',plan,planVersion,expectedTombstones,workspaceId}={}) {
+    if (workspaceId && workspaceId!==this.scope) throw new Error('The active ledger changed. Reopen the backup to review it again.');
+    const {summary}=await this.queueImported(inputs,{backup:true,receipt:{name,plan,planVersion,expectedTombstones}});
+    return summary;
+  }
+  getRestoreReceipt(id) {
+    return clone(restoreSummary(this.ledger.restoreReceipts?.[id],projected(this.ledger)));
+  }
+  async queueImported(inputs,{name,backup,receipt}) {
     const entries=inputs.map(input=>validateEntry(input,input.id));
     const result={added:0,restored:0,skipped:0};
     await this.edit(ledger=>{
       const current=projected(ledger), seen=new Set(Object.keys(current.entries));
       const latest=new Map(ledger.queue.map(op=>[op.key,op]));
       const manifest=name ? {id:this.uuid(),name:String(name).slice(0,255),createdAt:new Date().toISOString(),items:{}} : null;
+      const record=receipt ? {id:this.uuid(),name:String(receipt.name).slice(0,255),createdAt:new Date().toISOString(),items:[],planQueued:false} : null;
+      function track(op,kind,id,label) {
+        if (!record) return;
+        op.receiptId=record.id; op.receiptItem=op.opId;
+        record.items.push({ref:op.opId,kind,id,label,state:'queued',version:op.baseVersion+1});
+      }
       for (const entry of entries) {
         const key=entryKey(entry.id), version=current.tombstones[key]||0;
         const previous=latest.get(key);
         const undo=previous?.undoOf ? {version:previous.baseVersion+1,mutationId:previous.opId} : ledger.undoTombstones?.[key];
+        const previouslyDeleted=receipt?.expectedTombstones;
+        if (previouslyDeleted && (own(previouslyDeleted,entry.id)?previouslyDeleted[entry.id]:0)!==version) {result.skipped++;continue;}
         // Ordinary statement reimports may revive only the exact deletion
         // caused by undo. A backup explicitly restores any observed tombstone.
         if (seen.has(key) || ledger.blocked[key] || (version && !backup && undo?.version!==version)) {result.skipped++;continue;}
@@ -396,12 +530,24 @@ export class LedgerClient {
         if (backup) op.backup=true;
         if (version) {op.restore=true;if(!backup) op.restoreOf=undo.mutationId;}
         if (manifest) {op.tracked=true;manifest.items[key]={mutationId:op.opId,version:version+1,state:'queued'};}
+        track(op,'entry',entry.id,entry.label);
         seen.add(key);ledger.queue.push(op);
         result[version?'restored':'added']++;
       }
       if (manifest && result.added+result.restored) ledger.lastImport=manifest;
+      if (record) {
+        if (receipt.plan!==undefined) {
+          if (ledger.blocked.plan || receipt.planVersion!==current.planVersion) throw new Error('The savings plan changed. Reopen the backup to review it again.');
+          const op={opId:this.uuid(),key:'plan',value:validatePlan({...current.plan,...receipt.plan}),before:current.plan,baseVersion:current.planVersion};
+          track(op,'plan','plan','Savings plan'); ledger.queue.push(op);record.planQueued=true;
+        }
+        Object.assign(record,result);
+        ledger.restoreReceipts ||= {};
+        ledger.restoreReceipts[record.id]=record; ledger.lastRestoreId=record.id;
+        result.summary=restoreSummary(record,projected(ledger));
+      }
     });
-    if (result.added+result.restored) this.schedule();
+    if (result.added+result.restored || receipt?.plan!==undefined) this.schedule();
     return result;
   }
   async undoLastImport(id) {
@@ -423,7 +569,7 @@ export class LedgerClient {
           }
           item.state='skipped';result.skipped++;continue;
         }
-        ledger.queue.push({opId:this.uuid(),key,value:null,baseVersion:item.version,undoOf:item.mutationId});
+        ledger.queue.push({opId:this.uuid(),key,value:null,before:current.entries[key],baseVersion:item.version,undoOf:item.mutationId});
         item.state='undoQueued';result.removed++;
       }
       record.undoRequested=true;
@@ -446,8 +592,11 @@ export class LedgerClient {
     if (this.platform !== 'android') throw new Error('Pair from the Android app.');
     await this.serialized(async () => {
       const result = await this.request('POST', '/native/pair', details);
-      const scope = this.mobileScope(result.fingerprint);
-      await this.activate(scope);
+      // Native credentials may already point to the new host if activation
+      // fails. Do not resume writes using the previous workspace in that case.
+      this.paired=false;
+      await this.activateMobile(result,{explicit:true});
+      this.identityMismatch=false;
       this.paired = true; this.status = 'syncing'; this.error = ''; this.emit();
     });
     await this.sync();
@@ -457,7 +606,7 @@ export class LedgerClient {
     if (this.platform !== 'android') throw new Error('Unpair from the Android app.');
     await this.serialized(async () => {
       await this.request('POST', '/native/unpair', {});
-      this.paired = false; this.status = 'local'; this.error = ''; this.emit();
+      this.paired = false; this.status = 'local'; this.error = ''; this.identityMismatch=false; this.emit();
     });
   }
   sync() {
@@ -475,14 +624,24 @@ export class LedgerClient {
     });
     return this.activeSync;
   }
-  async pull(scope) {
-    const server = await this.request('GET', '/api/state');
+  async remoteState() {
+    let server;
+    try {server=await this.request('GET', '/api/state');}
+    catch(error) {if(this.platform==='android' && error.status===409) this.identityMismatch=true; throw error;}
     if (!server.hostId || !Array.isArray(server.entries) || !Number.isInteger(server.planVersion) || !server.plan)
       throw new Error('Windows returned an incomplete ledger.');
+    return server;
+  }
+  async pull(scope,remote) {
+    const server=remote||await this.remoteState();
     await this.edit(ledger => {
-      if ((this.authorizedHost && this.authorizedHost !== server.hostId) || (ledger.hostId && ledger.hostId !== server.hostId))
+      if ((this.authorizedHost && this.authorizedHost !== server.hostId) || (ledger.hostId && ledger.hostId !== server.hostId)) {
+        this.identityMismatch=this.platform==='android';
         throw new Error('The Windows ledger identity changed. Reopen Daymark or pair the correct computer.');
+      }
       ledger.hostId = server.hostId;
+      this.identityMismatch=false;
+      if (this.platform==='android' && server.discovery?.hostLabel) ledger.peer={...ledger.peer,label:server.discovery.hostLabel};
       ledger.entries = Object.fromEntries(server.entries.map(entry => [entryKey(entry.id), entry]));
       ledger.supportsRecovery = server.supportsRecovery===true;
       if (server.tombstones) ledger.tombstones=Object.fromEntries(Object.entries(server.tombstones).map(([id,version])=>[entryKey(id),version]));
@@ -504,7 +663,7 @@ export class LedgerClient {
     const body = {baseVersion:op.baseVersion};
     if (op.value !== null) body[plan ? 'plan' : 'entry'] = op.value;
     if (op.undoOf && !this.ledger.supportsRecovery) throw new Error('Update Daymark on Windows to safely undo this statement import.');
-    if (this.ledger.supportsRecovery && (op.tracked || op.undoOf || op.restore)) {
+    if (this.ledger.supportsRecovery && !plan && (op.tracked || op.undoOf || op.restore || op.receiptId)) {
       body.mutationId=op.opId;
       if (op.undoOf) body.undoOf=op.undoOf;
       if (op.restoreOf) body.restoreOf=op.restoreOf;
@@ -527,6 +686,11 @@ export class LedgerClient {
     const confirmed = new Map(receipts.map(r => [r.op.opId, r]));
     await this.edit(ledger => {
       const cancelUndos=new Set(), queuedUndos=new Set(ledger.queue.filter(op=>op.undoOf).map(op=>op.undoOf));
+      const receiptItems=new Map();
+      for(const op of ledger.queue) {
+        const group=ledger.restoreReceipts?.[op.receiptId];
+        if (group && !receiptItems.has(group.id)) receiptItems.set(group.id,new Map(group.items.map(item=>[item.ref,item])));
+      }
       ledger.queue = ledger.queue.filter(op => {
         if (op.undoOf && cancelUndos.has(op.undoOf)) return false;
         const receipt = confirmed.get(op.opId);
@@ -536,6 +700,8 @@ export class LedgerClient {
         const isUndo=op.undoOf && item?.mutationId===op.undoOf;
         if (!receipt.error) {
           commitValue(ledger, op, receipt.version);
+          const restored=receiptItems.get(op.receiptId)?.get(op.receiptItem);
+          if (restored) {restored.state=receipt.existing?'keptWindows':'acknowledged';restored.version=receipt.version;}
           if (isSource && item.state!=='skipped') {
             if (receipt.existing || !ledger.supportsRecovery) item.state='skipped';
             else if (item.state!=='undoQueued') item.state='saved';
@@ -554,6 +720,11 @@ export class LedgerClient {
           return false; // The local import was undone before it reached Windows.
         }
         if (isSource) item.state='conflicts';
+        for (const waiting of ledger.queue) {
+          if (waiting.key!==op.key) continue;
+          const restored=receiptItems.get(waiting.receiptId)?.get(waiting.receiptItem);
+          if (restored) restored.state='conflicts';
+        }
         const plan = op.key === 'plan';
         const remote = plan ? ledger.plan : ledger.entries[op.key] || null;
         ledger.blocked[op.key] = {
@@ -566,7 +737,7 @@ export class LedgerClient {
   }
   async sendCreates(ops) {
     const body={entries:ops.map(op => op.value)};
-    if (this.ledger.supportsRecovery && ops.some(op=>op.tracked)) body.mutationIds=ops.map(op=>op.tracked?op.opId:'');
+    if (this.ledger.supportsRecovery && ops.some(op=>op.tracked || op.receiptId)) body.mutationIds=ops.map(op=>op.tracked || op.receiptId?op.opId:'');
     const reply = await this.request('POST','/api/import',body);
     if (!Array.isArray(reply.receipts) || reply.receipts.length !== ops.length) throw new Error('Windows did not confirm the import.');
     return reply.receipts.map((receipt, i) => {
@@ -581,7 +752,16 @@ export class LedgerClient {
     this.status = 'syncing'; this.error = ''; this.emit();
     try {
       // Verify the peer and its ledger identity before sending a single edit.
-      await this.pull(scope);
+      const initial=await this.remoteState();
+      if (this.platform==='android' && !this.authorizedHost && this.peer) {
+        if (this.ledger.hostId && this.ledger.hostId!==initial.hostId) {
+          this.identityMismatch=true;
+          throw new Error('This computer is serving a different ledger. Export pending work and pair with the new ledger explicitly.');
+        }
+        await this.activateMobile({...this.peer,hostId:initial.hostId});
+        scope=this.scope;
+      }
+      await this.pull(scope,initial);
       const batch = this.ledger.queue.slice();
       let supportsImport = true;
       for (const group of writeGroups(batch)) {
@@ -621,6 +801,14 @@ export class LedgerClient {
       if (reviewedVersion !== undefined && reviewedVersion !== conflict.version)
         throw new Error('Another device changed this item again. Reopen the conflict to review the latest version.');
       const last = ledger.queue.filter(op => op.key === key).at(-1);
+      let carry={};
+      for (const op of ledger.queue.filter(op=>op.key===key && op.receiptId)) {
+        const restored=ledger.restoreReceipts?.[op.receiptId]?.items.find(item=>item.ref===op.receiptItem);
+        if (!restored) continue;
+        if(choice==='remote') {restored.state='keptWindows';restored.version=conflict.version;}
+        else if(op.opId!==last?.opId) restored.state='changed';
+        else {restored.state='queued';restored.version=conflict.version+1;carry={receiptId:op.receiptId,receiptItem:op.receiptItem,backup:op.backup};}
+      }
       const item=ledger.lastImport?.items[key];
       if (item?.state==='conflicts') item.state='skipped';
       ledger.queue = ledger.queue.filter(op => op.key !== key);
@@ -631,11 +819,11 @@ export class LedgerClient {
       // a new ID so an old offline edit can never resurrect the deleted row.
       if (key !== 'plan' && value && !conflict.remote && conflict.deleted) {
         if ((last.restore || last.backup) && ledger.supportsRecovery) {
-          ledger.queue.push({opId:this.uuid(),key,value,baseVersion,restore:true});return;
+          ledger.queue.push({opId:this.uuid(),key,value,baseVersion,restore:true,...carry});return;
         }
         value = { ...value, id: this.uuid() }; newKey = entryKey(value.id); baseVersion = 0;
       }
-      ledger.queue.push({ opId: this.uuid(), key: newKey, value, baseVersion });
+      ledger.queue.push({ opId: this.uuid(), key: newKey, value, baseVersion, ...carry });
     });
     if (!Object.keys(this.ledger.blocked).length && this.status === 'conflict') {
       this.status = this.paired ? 'syncing' : 'local'; this.emit();

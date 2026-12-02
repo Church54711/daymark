@@ -22,8 +22,21 @@ async function checkedOrigin(url, fingerprint) {
 export async function attachAndroidShell(context) {
   let device;
   let origin;
+  let online = true;
+  let pairIntent = null;
+  const exports = [];
   await context.exposeBinding('daymarkTestNative', async (_frame, method, path, raw) => {
     if (path === '/native/status') return [200, device?.status ?? { paired: false }];
+    if (path === '/native/pair-intent') return [200, pairIntent || {}];
+    if (path === '/native/pair-intent/consume') {
+      const pending = pairIntent;
+      pairIntent = null;
+      return [200, pending || {}];
+    }
+    if (path === '/native/export') {
+      exports.push(JSON.parse(raw));
+      return [200, { saved:true }];
+    }
     if (path === '/native/unpair') {
       device = undefined;
       return [200, { paired: false }];
@@ -52,8 +65,8 @@ export async function attachAndroidShell(context) {
       device.status = { ...device.status, url: nextOrigin };
       return [200, device.status];
     }
-    if (path === '/native/pair-intent') return [200, {}];
     if (!path.startsWith('/api/')) throw Error('Unexpected native test route');
+    if (!online) return [0, { error:'The test phone is offline.' }];
     const result = await context.request.fetch(origin + path, {
       method, ignoreHTTPSErrors: true,
       headers: { Authorization: 'Bearer ' + device.token },
@@ -70,4 +83,8 @@ export async function attachAndroidShell(context) {
       }
     };
   });
+  return {
+    exports, setOnline(value) { online = value; },
+    deliverPairIntent(details) { pairIntent = {...details}; }
+  };
 }

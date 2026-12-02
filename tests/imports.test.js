@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {bulkSelectable,categoryHistory,copyMapping,layoutSignature,parseMoney,parseDate,parseCSV,mapTable,parseOFX,prepareImport,pdfTable,readDelimited,decodeStatement,mappingError,suggestCategory} from '../web/statement-parser.js';
 import {receiptStatus} from '../web/imports.js';
+import {reviewPlaidRows} from '../web/plaid.js';
 
 test('CSV preamble, delimiter detection, multiline quoting, and exact money cents',()=>{
   const table = parseCSV('\uFEFFChecking 1234\r\nDate;Description;Amount\r\n12/01/2026;"A, ""tea""\r\nshop";"($1,014.09)"\r\n');
@@ -139,4 +140,51 @@ test('receipts distinguish queued, confirmed, skipped, and conflicted outcomes',
   assert.match(receiptStatus({queued:2,saved:1,conflicts:1},state),/1 transaction saved to Windows.*2 transactions saved on this device.*1 sync conflict/);
   assert.match(receiptStatus({undoRequested:true,undoQueued:1,skipped:1,undone:2},state),/2 transactions removed.*1 removal queued until Windows reconnects.*1 transaction skipped/);
   assert.match(receiptStatus({queued:1},{status:'local',platform:'android',paired:false}),/until you pair with Windows/);
+});
+
+test('OFX transfer type and destination-account metadata require individual selection under a neutral merchant',async()=>{
+  const neutral = ofx('001','x1').replace('A &amp; B','ACH ONLINE');
+  for (const fixture of [
+    neutral.replace('<TRNTYPE>DEBIT','<TRNTYPE>XFER'),
+    neutral.replace('</STMTTRN>','<BANKACCTTO><ACCTID>002</BANKACCTTO></STMTTRN>'),
+    neutral.replace('</STMTTRN>','<MEMO>Transfer to savings</STMTTRN>')
+  ]) {
+    const [row] = await prepareImport(parseOFX(fixture).records,[],'ofx');
+    assert.equal(row.label,'ACH ONLINE');
+    assert.equal(row.transfer,true);
+    assert.equal(row.selected,false);
+  }
+  const [ordinary] = await prepareImport(parseOFX(neutral).records,[],'ofx');
+  assert.equal(ordinary.selected,true);
+});
+
+test('CSV structured types and categories identify transfers in signed and split exports',async()=>{
+  for (const csv of [
+    'Date,Description,Amount,Transaction Type\n12/1/26,ACH ONLINE,-12.34,Internal Transfer',
+    'Date,Description,Debit,Credit,Transaction Type\n12/1/26,ACH ONLINE,12.34,,XFER',
+    'Date,Description,Amount,Category\n12/1/26,ACH ONLINE,-12.34,Credit Card Payment'
+  ]) {
+    const [row]=await prepareImport(mapTable(parseCSV(csv)).records,[],'csv');
+    assert.equal(row.transfer,true);
+    assert.equal(row.selected,false);
+  }
+  const [neutral]=await prepareImport(mapTable(parseCSV('Date,Description,Amount,Type\n12/1/26,ACH ONLINE,-12.34,ACH')).records,[],'csv');
+  assert.equal(neutral.selected,true);
+});
+
+test('file and Plaid previews skip manual deletions and conflicts, and offer an undo-restorable transaction with its original ID',async()=>{
+  const records=mapTable(parseCSV('Date,Description,Amount\n12/1/26,Manual,-1\n12/2/26,In conflict,-2\n12/3/26,Undone,-3')).records;
+  const first=await prepareImport(records,[],'same file');
+  const [removed,blocked,undone]=first;
+  const state = {manuallyDeletedIds:[removed.id],blockedEntryIds:[blocked.id],undoRestorableIds:{[undone.id]:2}};
+  const file = await prepareImport(records,[],'same file',state);
+  const bank = reviewPlaidRows(first,[],state);
+  for (const group of [file,bank]) {
+    assert.equal(group[0].selected,false);assert.equal(group[0].removed,true);
+    assert.equal(group[1].selected,false);assert.equal(group[1].blocked,true);
+    assert.equal(group[2].selected,true);
+  }
+  assert.deepEqual(file.filter(bulkSelectable).map(row=>row.id),[undone.id]);
+  assert.deepEqual(bank.map(row=>row.locked),[true,true,false]);
+  assert.equal(bank[2].entry.id,undone.id);
 });

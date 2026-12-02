@@ -33,7 +33,7 @@ func hostCertificate(dir string) (tls.Certificate, string, error) {
 			return tls.Certificate{}, "", err
 		}
 		now := time.Now()
-		template := x509.Certificate{SerialNumber: serial, Subject: pkix.Name{CommonName: "Tina Budget Sync"}, NotBefore: now.Add(-24 * time.Hour), NotAfter: now.AddDate(25, 0, 0), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+		template := x509.Certificate{SerialNumber: serial, Subject: pkix.Name{CommonName: "Daymark Sync"}, NotBefore: now.Add(-24 * time.Hour), NotAfter: now.AddDate(25, 0, 0), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
 		der, err := x509.CreateCertificate(rand.Reader, &template, &template, &key.PublicKey, key)
 		if err != nil {
 			return tls.Certificate{}, "", err

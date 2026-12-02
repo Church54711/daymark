@@ -44,6 +44,7 @@ document
   .forEach((el) => (el.innerHTML = navHtml()));
 function notify(message, action) {
   const el = document.querySelector("#notice");
+  el.onfocusout = null;
   el.textContent = message;
   if (action) {
     const button = document.createElement("button");
@@ -63,9 +64,16 @@ function notify(message, action) {
   clearTimeout(notifyTimer);
   notifyTimer = setTimeout(
     () => {
-      if (el.contains(document.activeElement)) return;
-      el.classList.remove("shown");
-      el.replaceChildren();
+      function dismiss() {
+        el.onfocusout = null;
+        el.classList.remove("shown");
+        el.replaceChildren();
+      }
+      if (el.contains(document.activeElement)) {
+        el.onfocusout = (event) => {
+          if (!el.contains(event.relatedTarget)) dismiss();
+        };
+      } else dismiss();
     },
     action ? 15000 : 3500,
   );

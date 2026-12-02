@@ -36,6 +36,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.SSLException;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -51,7 +52,7 @@ public final class DaymarkActivity extends Activity {
     private String appearance;
     private PairingStore vault;
     private PairedComputer computer;
-    private volatile JSONObject pendingPair;
+    private final AtomicReference<JSONObject> pendingPair = new AtomicReference<>();
     private ValueCallback<Uri[]> picker;
     private String saveId;
     private String saveBody;
@@ -178,7 +179,8 @@ public final class DaymarkActivity extends Activity {
                 if (value == null || value.length() > 1024) return false;
                 values.put(field, value);
             }
-            pendingPair = checkedPair(values);
+            pendingPair.set(checkedPair(values));
+            intent.setData(null);
             return true;
         } catch (JSONException | IllegalArgumentException ignored) {
             return false;
@@ -230,7 +232,7 @@ public final class DaymarkActivity extends Activity {
         }
 
         @Override public void onPageFinished(WebView view, String url) {
-            if (INDEX.equals(url) && pendingPair != null) notifyPairIntent();
+            if (INDEX.equals(url) && pendingPair.get() != null) notifyPairIntent();
         }
 
         private WebResourceResponse missing() {
@@ -295,19 +297,17 @@ public final class DaymarkActivity extends Activity {
 
     private HostTransport.Reply route(String method, String path, String body)
             throws GeneralSecurityException, IOException, JSONException {
-        if ("GET".equals(method) && "/native/pair-intent".equals(path)) {
-            JSONObject intent = pendingPair;
+        boolean consume = "POST".equals(method) && "/native/pair-intent/consume".equals(path);
+        if (consume || ("GET".equals(method) && "/native/pair-intent".equals(path))) {
+            JSONObject intent = consume ? pendingPair.getAndSet(null) : pendingPair.get();
             return json(200, intent == null ? new JSONObject() : intent);
         }
         if ("POST".equals(method) && "/native/unpair".equals(path)) {
             vault.clear();
-            pendingPair = null;
             return json(200, PairedComputer.status(null));
         }
         if ("POST".equals(method) && ("/native/pair".equals(path) || "/native/reconnect".equals(path))) {
-            HostTransport.Reply result = computer.connect(new JSONObject(body), "/native/reconnect".equals(path));
-            if (result.status / 100 == 2) pendingPair = null;
-            return result;
+            return computer.connect(new JSONObject(body), "/native/reconnect".equals(path));
         }
         JSONObject credentials = vault.get();
         if ("GET".equals(method) && "/native/status".equals(path)) return json(200, PairedComputer.status(credentials));

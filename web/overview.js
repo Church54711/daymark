@@ -156,7 +156,9 @@ function budgetSummary(snapshot, month) {
     money(Math.abs(remainingCents)) +
     (remainingCents < 0 ? " over target" : " left");
   return (
-    '<div class="budget-glance"><div><strong>' +
+    '<div class="budget-glance" data-state="' +
+    (remainingCents < 0 ? "over" : "under") +
+    '"><div><strong>' +
     label +
     "</strong><span>" +
     balance +
@@ -176,6 +178,7 @@ function budgetSummary(snapshot, month) {
 function hero(snapshot, firstRun) {
   const p = snapshot.plan || {},
     f = forecast(p);
+  const archived = Number(f.endDate.slice(0, 4)) < new Date().getFullYear();
   const set = Boolean(
     p.startingCents ||
     p.cutCents ||
@@ -186,14 +189,21 @@ function hero(snapshot, firstRun) {
   return (
     '<section class="hero" aria-labelledby="outlook-title"><div class="hero-art" aria-hidden="true"></div><div class="hero-text"><div class="hero-label">' +
     icon("sun", 19) +
-    'Year-end outlook</div><h2 id="outlook-title">' +
+    (archived ? "Previous year’s forecast" : "Year-end outlook") +
+    '</div><h2 id="outlook-title">' +
     (set ? money(f.projectedCents) : "See your year-end savings") +
     "</h2><p>" +
     (set
-      ? "Estimated savings by December 31, " + esc(f.endDate.slice(0, 4)) + "."
+      ? archived
+        ? "December 31, " +
+          esc(f.endDate.slice(0, 4)) +
+          " estimate. Update your balance and date for this year."
+        : "Estimated savings by December 31, " +
+          esc(f.endDate.slice(0, 4)) +
+          "."
       : "Start with your balance and see where this year could take you.") +
     '</p><button class="hero-button" data-action="plan">' +
-    (set ? "View forecast" : "Set up forecast") +
+    (archived ? "Update forecast" : set ? "View forecast" : "Set up forecast") +
     icon("arrow", 16) +
     "</button>" +
     (firstRun

@@ -67,9 +67,18 @@ export const categories = {
   income: ["Income", "var(--swatch-income, #46785d)"],
 };
 export function cat(key) {
-  return Object.hasOwn(categories, key)
-    ? categories[key]
-    : [String(key || "Other"), categories.other[1]];
+  if (Object.hasOwn(categories, key)) return categories[key];
+  if (!key) return categories.other;
+  const name = String(key);
+  let hash = 2166136261;
+  for (const letter of name.toLowerCase())
+    hash = Math.imul(hash ^ letter.codePointAt(0), 16777619);
+  return [
+    name,
+    "hsl(" +
+      ((hash >>> 0) % 360) +
+      " var(--custom-saturation,36%) var(--custom-lightness,43%))",
+  ];
 }
 export function esc(value) {
   return String(value ?? "").replace(
@@ -103,6 +112,23 @@ export function expenseCategoryKeys(entries = [], plan = {}) {
   }
   for (const key of Object.keys(plan?.monthlyLimits || {})) keys.add(key);
   return [...keys];
+}
+export function expenseCategoryName(value, choices) {
+  const name = value.trim();
+  const normalized = name.toLowerCase();
+  if (
+    !name ||
+    [...name].length > 80 ||
+    ["income", "__proto__", "constructor", "prototype"].includes(normalized)
+  )
+    return null;
+  return (
+    choices.find(
+      (key) =>
+        key.toLowerCase() === normalized ||
+        cat(key)[0].toLowerCase() === normalized,
+    ) || name
+  );
 }
 export function categoryOptions(
   selected,

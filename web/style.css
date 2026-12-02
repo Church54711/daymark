@@ -1040,7 +1040,9 @@ dialog::backdrop {
   .mobile-nav a {
     font-size: 10px;
     color: #5b695e;
-    min-width: 46px;
+    min-width: 0;
+    flex: 1 1 0;
+    padding-inline: 3px;
     min-height: 45px;
     text-decoration: none;
     display: flex;
@@ -1329,8 +1331,8 @@ dialog::backdrop {
     min-height: 33px;
   }
   .period-arrow {
-    min-height: 32px;
-    min-width: 31px;
+    min-height: 44px;
+    min-width: 44px;
   }
 }
 

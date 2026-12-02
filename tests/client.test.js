@@ -16,6 +16,7 @@ class MemoryStore {
     return result.value;
   }
   read(k) { return this.change([k], v => ({ value: v[k] })); }
+  async keys() { return [...this.values.keys()]; }
 }
 const sample = overrides => ({
   kind: 'expense', label: 'Milk tea', category: 'Food & drinks', date: '2026-11-23', amountCents: 625, ...overrides,
@@ -360,4 +361,108 @@ test('partial plan saves retain targets and recurring templates across offline e
   await assert.rejects(next.savePlan({recurringEntries:[{...rule,day:32}]},2),/recurring/);
   await next.savePlan({monthlyLimits:{},recurringEntries:[]},2);await next.sync();
   assert.deepEqual(h.hosts[h.a].plan.monthlyLimits,{});assert.deepEqual(h.hosts[h.a].plan.recurringEntries,[]);
+});
+
+test('atomic backup restore receipts account for exact rows and plan even after choosing Windows or editing later',async()=>{
+  const h=harness(),c=h.create();await c.init();await c.pair({fingerprint:h.a});
+  const deleted=await c.saveEntry(sample({id:'deleted',label:'Old receipt'}));await c.sync();
+  await c.deleteEntry(deleted.id,1);await c.sync();
+  const fresh=sample({id:'new',label:'Restored expense'});
+  await assert.rejects(c.restoreBackup([fresh],{plan:{years:18},planVersion:9}),/plan changed/);
+  assert.equal(c.snapshot().pending,0);assert.equal(c.snapshot().lastRestore,null);
+  const receipt=await c.restoreBackup([fresh,deleted],{name:'June backup',plan:{years:18},planVersion:0,workspaceId:c.scope,expectedTombstones:c.snapshot().tombstones});
+  assert.equal(receipt.total,3);assert.equal(receipt.queued,3);assert.equal(receipt.planQueued,true);
+  await h.send('PUT','/api/restore/deleted',{entry:{...deleted,label:'Changed on Windows'},baseVersion:2});
+  await h.send('PUT','/api/plan',{baseVersion:0,plan:{...c.snapshot().plan,years:7}});
+  await c.sync();
+  assert.equal(c.snapshot().lastRestore.conflicts,2);assert.equal(c.snapshot().lastRestore.acknowledged,1);
+  const view=c.snapshot();for(const conflict of view.conflicts)await c.resolveConflict(conflict.id,'remote',conflict.version);
+  await c.sync();assert.equal(c.snapshot().status,'synced');
+  const n=h.create();await n.init();
+  const stable=n.getRestoreReceipt(receipt.id);
+  assert.equal(stable.keptWindows,2);assert.equal(stable.acknowledged,1);assert.equal(stable.queued,0);
+  await n.saveEntry(sample({id:'unrelated'}));
+  assert.deepEqual(n.getRestoreReceipt(receipt.id),stable);
+  await n.saveEntry({...n.snapshot().entries.find(e=>e.id===fresh.id),amountCents:999});
+  await n.sync();assert.equal(n.getRestoreReceipt(receipt.id).changed,1);assert.equal(n.getRestoreReceipt(receipt.id).acknowledged,0);
+  assert.equal(n.snapshot().plan.years,7);
+});
+
+test('receipt survives lost acknowledgement, unrelated restores and rebasing a chosen backup value',async()=>{
+  const h=harness(),c=h.create();await c.init();await c.pair({fingerprint:h.a});
+  const a=sample({id:'restore-one'}),b=sample({id:'restore-two'});
+  const first=await c.restoreBackup([a]);
+  h.controls.dropReply=true;await c.sync();
+  assert.equal(c.getRestoreReceipt(first.id).acknowledged,0);
+  const n=h.create();await n.init();
+  const second=await n.restoreBackup([b]);
+  await h.send('PUT','/api/entries/'+b.id,{baseVersion:0,entry:{...b,label:'Financial record on Windows'}});
+  await n.sync();
+  assert.equal(n.getRestoreReceipt(first.id).acknowledged,1);
+  assert.equal(n.getRestoreReceipt(second.id).conflicts,1);
+  const [conflict]=n.snapshot().conflicts;
+  await n.resolveConflict(conflict.id,'local',conflict.version);
+  assert.equal(n.getRestoreReceipt(second.id).queued,1);assert.equal(n.getRestoreReceipt(second.id).acknowledged,0);
+  await n.sync();assert.equal(n.getRestoreReceipt(second.id).acknowledged,1);
+  assert.equal(n.getRestoreReceipt(second.id).items[0].version,2);
+  assert.equal(n.snapshot().entries.find(e=>e.id===b.id).label,b.label);
+});
+
+test('recovery archive retains old offline deletes and plan with no cross-ledger writes after same-pin identity rotation',async()=>{
+  const h=harness(),c=h.create();await c.init();await c.pair({fingerprint:h.a});
+  const entry=await c.saveEntry(sample({id:'old-only'}));await c.sync();
+  const old=c.snapshot().workspaceId;
+  await c.deleteEntry(entry.id,1);await c.savePlan({years:15},0);
+  await c.unpair();
+  h.hosts[h.a]=fakeHost('replacement-under-same-certificate');
+  await c.pair({fingerprint:h.a});
+  assert.notEqual(c.snapshot().workspaceId,old);assert.equal(c.snapshot().pending,0);assert.equal(c.snapshot().plan.years,20);
+  assert.deepEqual(h.hosts[h.a].entries.size,0);
+  const [archive]=await c.recoveryWorkspaces();assert.equal(archive.id,old);assert.equal(archive.pending,2);
+  const r=await c.exportRecovery(old);assert.equal(r.format,'daymark-workspace-recovery');assert.equal(r.entries.length,0);
+  assert.deepEqual(r.pendingOperations.map(x=>x.operation),['delete','plan']);assert.equal(r.pendingOperations[0].before.label,'Milk tea');
+  assert.equal(r.pendingOperations[0].value,null);assert.equal(r.pendingOperations[1].before.years,20);assert.equal(r.pendingOperations[1].value.years,15);
+  const restored=h.create();await restored.init();await restored.sync();assert.equal((await restored.exportRecovery(old)).pendingOperations.length,2);
+  assert.equal(restored.snapshot().plan.years,20);await assert.rejects(restored.exportRecovery('active:android'));
+});
+
+test('pre-upgrade workspaces survive migration: known same identity keeps its scope, unverified legacy edits are archived',async()=>{
+  const h=harness(),c=h.create();await c.init();await c.pair({fingerprint:h.a});
+  await c.saveEntry(sample({id:'legacy'}));await c.sync();
+  await c.saveEntry(sample({id:'queued'}));await c.unpair();
+  const canonical=c.scope,legacy='android:'+h.a;
+  const original=structuredClone(h.store.values.get(canonical));
+  h.store.values.delete(canonical);h.store.values.set(legacy,original);h.store.values.set('active:android',{scope:legacy});
+  Object.assign(h.native,{paired:true,fingerprint:h.a,hostId:'host-a'});
+  const n=h.create();await n.init();assert.equal(n.scope,legacy);assert.equal(n.snapshot().pending,1);
+  // Another legacy store had a pin but had never completed a state GET, so
+  // its edits cannot be proven to belong to the newly served host.
+  original.hostId=null;h.store.values.set(legacy,original);
+  const fresh=h.create();await fresh.init();await fresh.sync();
+  assert.notEqual(fresh.scope,legacy);assert.equal(h.hosts[h.a].entries.has('queued'),false);
+  assert.equal((await fresh.exportRecovery(legacy)).pendingOperations[0].id,'queued');
+});
+
+test('preview deletion flags agree with the atomic importer for manual and undo tombstones, including offline operations',async()=>{
+  const h=harness(),c=h.create();await c.init();await c.pair({fingerprint:h.a});
+  const manual=await c.saveEntry(sample({id:'manual-delete'}));await c.sync();
+  await c.importEntries([sample({id:'undone'})],{name:'test.csv'});await c.sync();
+  await c.deleteEntry(manual.id,1);await c.undoLastImport(c.snapshot().lastImport.id);
+  for (const settle of [false,true]) {
+    if(settle)await c.sync();
+    assert.deepEqual(c.snapshot().manuallyDeletedIds,['manual-delete']);assert.deepEqual(c.snapshot().undoRestorableIds,{undone:2});
+  }
+  assert.equal(await c.importEntries([sample({id:'manual-delete'}),sample({id:'undone'})]),1);
+  await c.sync();assert.deepEqual(c.snapshot().manuallyDeletedIds,['manual-delete']);assert.deepEqual(c.snapshot().undoRestorableIds,{});
+});
+
+test('legacy unscoped caches with unknown ownership remain exportable and never travel to a new pairing',async()=>{
+  const h=harness(),prior=h.create();await prior.init();
+  const old=h.store.values.get('android:first-device-ledger');
+  old.entries['entry:historic']={...sample({id:'historic'}),note:'',version:1};
+  const next=h.create();await next.init();await next.pair({fingerprint:h.b});
+  assert.equal(next.snapshot().entries.length,0);assert.equal(h.hosts[h.b].entries.size,0);
+  const drafts=await next.recoveryWorkspaces();
+  assert.equal(drafts[0].id,'android:first-device-ledger');
+  assert.equal((await next.exportRecovery(drafts[0].id)).entries[0].id,'historic');
 });

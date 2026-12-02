@@ -21,6 +21,13 @@ export function annualMonths(entries, year) {
   return sums;
 }
 
+const compactAmount = new Intl.NumberFormat("en-US", {
+  style: "currency",
+  currency: "USD",
+  notation: "compact",
+  maximumFractionDigits: 2,
+});
+
 export function annualChart(entries, year) {
   const months = annualMonths(entries, year);
   const highest = months.reduce(
@@ -50,7 +57,9 @@ export function annualChart(entries, year) {
         (peak ? (row.spent / peak) * 100 : 0) +
         '%"></span></span><span>' +
         row.name.slice(0, 3) +
-        "</span></button>"
+        '</span><small aria-hidden="true">' +
+        (row.count ? compactAmount.format(row.spent / 100) : "—") +
+        "</small></button>"
       );
     })
     .join("");
@@ -63,7 +72,7 @@ export function annualChart(entries, year) {
         highest.name +
         "."
       : "Add expenses to compare months in " + year + ".") +
-    '</p></div><span class="annual-year">' +
+    ' Choose a month to see its spending.</p></div><span class="annual-year">' +
     year +
     '</span></div><div class="annual-graph"><div class="annual-axis" aria-hidden="true"><span>' +
     money(peak).replace(/\.00$/, "") +

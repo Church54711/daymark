@@ -114,6 +114,7 @@ func openOrRecoverLedger(dir string, explicit bool, ask func(string) bool) (*led
 	// Recovery must never revive a revoked token or replay a cache of pending
 	// edits against an older ledger revision. Start a fresh authorization epoch.
 	d.AgentToken = ""
+	d.AgentScope = ""
 	d.Devices = map[string]pairedDevice{}
 	d.SyncEnabled = false
 	d.HostID = randomToken()

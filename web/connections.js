@@ -1,4 +1,4 @@
-import {backupDue, computerAddress, makeBackup, pairingLink, parsePairing, previewBackup, readBackup, transactionCSV} from './connections-data.js';
+import {backupDue, computerAddress, makeBackup, pairingLink, parsePairing, previewBackup, readBackup, recoveryExport, restoreOutcome, transactionCSV} from './connections-data.js';
 
 const icons = {
   devices: '<rect x="2" y="4" width="15" height="12" rx="2"/><path d="M5 20h8m-4-4v4"/><rect x="15" y="10" width="7" height="11" rx="1.5"/>',
@@ -82,7 +82,7 @@ function dateText(raw, withTime = false) {
   if (!Number.isFinite(date.getTime())) return '';
   return date.toLocaleString(undefined,withTime ? {month:'short',day:'numeric',hour:'numeric',minute:'2-digit'} : {month:'short',day:'numeric',year:'numeric'});
 }
-const plural = (count, unit) => count + ' ' + unit + (count === 1 ? '' : 's');
+const plural = (count, unit) => count + ' ' + (count===1 ? unit : unit==='entry' ? 'entries' : unit+'s');
 
 const backupMemory = new Map();
 const historyKey = id => 'daymark.backup.v1.' + id;
@@ -216,10 +216,12 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
   },'cx-primary');
   const unlinkBtn = button('Unpair this phone',()=> {
     const count = client.snapshot().pending;
-    const pending = count ? ' The phone holds ' + plural(count,'pending change') + ' for this computer. Pair with the same computer again to send them.' : '';
-    confirm('Unpair this phone?', 'This phone will stop syncing. Its local copy stays available.' + pending, 'Unpair phone',async()=>{
+    const pending = count ? ' The phone holds ' + plural(count,'pending change') + ' for this Windows ledger. Reconnect to its original identity to send them.' : '';
+    const scope=client.snapshot().workspaceId;
+    dialog('Unpair this phone?',panel(para('This phone will stop syncing. Its local copy stays available in Ledger recovery.' + pending),
+      actions(button('Export recovery file',()=>saveRecovery(scope)),button('Cancel',closeDialog),button('Unpair phone',async()=>{
       await client.unpair(); closeDialog(); toast('Phone unpaired.');
-    },true);
+    },'cx-danger'))));
   },'cx-subtle');
   const addressBtn = button('Update computer address',()=>mobileAddress(),'cx-subtle');
   const heroCopy = group('cx-hero-copy',status,syncTitle,syncBody,actions(pairBtn,syncBtn,addressBtn,unlinkBtn),syncMeta);
@@ -243,24 +245,46 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
   devicesCard.append(deviceList,actions(refreshDevices),hostOptions);
   const agentsCard = section('Agent access','agent',android
     ? 'On your Windows computer, connect a desktop AI agent to your ledger from this page.'
-    : 'Let a desktop agent read transactions, add or edit entries, and update your savings plan through MCP.');
+    : 'Connect a desktop agent to analyze your ledger. You choose whether it can make changes.');
   const grantStatus = el('p','cx-meta');
   const setupBtn = button('Set up agent access',()=> {
     if (grant?.enabled) return showAgentConfig(grant.config);
-    confirm('Give an agent ledger access?', 'A client configured on this Windows account can read, edit, and delete transactions and change your plan while Daymark is running. You can revoke this connection here.', 'Enable agent access',async()=>{
-      const {url,token} = await request('GET','/api/agent');
-      const result = await request('POST','/api/ai/agent-config',{url,token});
-      grant = {enabled:true,config:result.config};
-      paintGrant();
-      showAgentConfig(result.config);
-    });
+    chooseAgentScope();
   });
+  const changePermissions=button('Change permissions',chooseAgentScope,'cx-subtle');
+  function chooseAgentScope() {
+    const editing=!!grant?.enabled;
+    const fields=el('fieldset','cx-agent-choices');
+    fields.append(el('legend',null,'Ledger permissions'));
+    const choices=[
+      ['read','Analysis only','Read transactions, spending summaries, and your saved plan.'],
+      ['write','Read and edit','Also add, edit, and delete transactions, import records, and change your plan.']
+    ];
+    for(const [value,title,hint] of choices){
+      const radio=el('input');radio.type='radio';radio.name='agent-scope';radio.value=value;radio.checked=value===(grant?.scope || 'read');
+      radio.setAttribute('aria-label',title);
+      const label=el('label','cx-agent-option');
+      label.append(radio,group('cx-agent-option-copy',el('strong',null,title),el('small',null,hint)));
+      fields.append(label);
+    }
+    const save=button(editing?'Save permissions':'Enable agent access',async()=>{
+      const scope=fields.querySelector(':checked').value;
+      grant=await request('PUT','/api/agent',{scope});
+      if(!active)return;
+      paintGrant();
+      showAgentConfig(grant.config);
+    },'cx-primary');
+    dialog(editing?'Change agent permissions':'Set up agent access',panel(fields,
+      para(editing?'The MCP configuration stays the same. Changing access replaces the direct API token.':'A desktop agent configured on this Windows account can use this access while Daymark is running. You can revoke it here.'),
+      actions(button('Cancel',closeDialog),save)));
+  }
   function showAgentConfig(config) {
     const text = JSON.stringify(config,null,2);
     const output = readout(text);
     output.rows = 6;
     const advanced = el('details','cx-details');
-    advanced.append(el('summary',null,'Direct API access'),para('Use a bearer token with a local client that calls the ledger API directly. Whoever holds this token can read and change the ledger.'));
+    const permission=grant?.scope==='write'?'read and change the ledger':'read the ledger for analysis';
+    advanced.append(el('summary',null,'Direct API access'),para('A local client can use this token to '+permission+'.'));
     const reveal = button('Reveal API token',async()=>{
       const {url,token} = await request('GET','/api/agent');
       if (!advanced.isConnected) return;
@@ -276,33 +300,49 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
     await request('POST','/api/agent/revoke',{});
     grant = {enabled:false};
     paintGrant();
-    await request('DELETE','/api/ai/agent-config');
     closeDialog(); toast('Agent access revoked.');
   },true),'cx-danger-link');
   function paintGrant() {
-    grantStatus.textContent = grant?.enabled ? 'Access enabled on this Windows account.' : 'Agent access is off.';
+    grantStatus.textContent = !grant ? 'Checking permissions…' : grant.enabled ? (grant.scope==='write'?'Read and edit enabled.':'Analysis-only access enabled.') : 'Agent access is off.';
+    setupBtn.disabled=!grant;
     setupBtn.textContent = grant?.enabled ? 'Show configuration' : 'Set up agent access';
     revokeAgent.hidden = !grant?.enabled;
+    changePermissions.hidden = !grant?.enabled;
   }
-  if (!android && !demo) agentsCard.append(grantStatus,actions(setupBtn,revokeAgent));
+  if (!android && !demo) agentsCard.append(grantStatus,actions(setupBtn,changePermissions,revokeAgent));
 
   const backups = section('Backup & restore','archive','A JSON backup includes your entries and plan. A CSV contains transactions for a spreadsheet. Both files contain financial details in plain text.');
   const lastBackup = el('p','cx-meta');
   const restoreNote = el('p','cx-restore-status');
   restoreNote.setAttribute('role','status');
-  let receipt;
+  const receiptDetails = button('View restore details',()=>{
+    const receipt=client.snapshot().lastRestore;
+    if (!receipt) return;
+    const labels={queued:'Waiting',acknowledged:'Confirmed on Windows',conflicts:'Needs review',keptWindows:'Kept Windows version',changed:'Superseded by a later change'};
+    const items=el('ul','cx-receipt-items');
+    const priority={conflicts:0,keptWindows:1,changed:2,queued:3,acknowledged:4};
+    const ordered=[...(receipt.items || [])].sort((a,b)=>(priority[a.state]??0)-(priority[b.state]??0));
+    let index=0;
+    const more=button('Show more changes',appendPage,'cx-subtle');
+    function appendPage() {
+      const stop=Math.min(index+40,ordered.length);
+      for (;index<stop;index++) {
+        const item=ordered[index],row=el('li');
+        row.append(el('strong',null,item.kind==='plan'?'Savings plan':item.label || 'Transaction'),el('span',null,labels[item.state] || 'Unconfirmed'));
+        items.append(row);
+      }
+      more.hidden=index>=ordered.length;
+    }
+    appendPage();
+    dialog('Latest backup restore',panel(para([receipt.name,dateText(receipt.createdAt,true)].filter(Boolean).join(' · ')),
+      para(restoreOutcome(receipt,client.snapshot().platform,client.snapshot().paired)),items,actions(more,button('Done',closeDialog))));
+  },'cx-subtle');
   function paintBackupStatus(current=client.snapshot()) {
     const history = backupHistory(current.workspaceId);
     lastBackup.textContent = history.savedAt ? 'Last backup on this device was ' + dateText(history.savedAt,true) + '.' : 'No saved backup recorded on this device.';
-    if (!receipt || receipt.scope !== current.workspaceId) {restoreNote.hidden=true; return;}
-    restoreNote.hidden=false;
-    const summary=[receipt.rows || !receipt.plan ? plural(receipt.rows,'transaction') : '',receipt.plan?'your savings plan':''].filter(Boolean).join(' and ');
-    let confirmation = 'Saved on this device and waiting for Windows to confirm.';
-    if (receipt.confirmed || (current.status==='synced' && current.pending===0 && !current.conflicts.length)) {
-      receipt.confirmed = true; confirmation='Confirmed on Windows.';
-    } else if (!current.paired) confirmation = android ? 'Saved locally. Pair this phone to sync.' : 'Saved locally. Reopen Daymark to sync with Windows.';
-    else if (current.conflicts.length) confirmation = 'Saved locally. Review sync conflicts below before Windows can confirm all changes.';
-    restoreNote.textContent='Saved '+summary+' from the backup. '+confirmation;
+    const receipt = current.lastRestore;
+    restoreNote.hidden = receiptDetails.hidden = !receipt;
+    if (receipt) restoreNote.textContent = 'Latest restore · ' + restoreOutcome(receipt,current.platform,current.paired);
   }
   const picker = el('input','cx-file');
   picker.type = 'file';
@@ -315,10 +355,10 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
     try {
       if (file.size > 32 * 1024 * 1024) throw Error('Choose a backup smaller than 32 MB.');
       const backup = readBackup(await file.text());
-      if (active) reviewRestore(backup);
+      if (active) reviewRestore(backup,file.name);
     } catch(e) { inlineError(backups,e.message); }
   });
-  function reviewRestore(backup) {
+  function reviewRestore(backup,name) {
     const original = client.snapshot();
     const {fresh,deleted,existing,changed,restorePlan,planDiffers} = previewBackup(backup,original);
     const missing = [...fresh,...deleted];
@@ -328,23 +368,86 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
     planLabel.hidden = !planDiffers;
     const detail = para(plural(fresh.length,'new transaction') + ' to add. ' + (deleted.length ? plural(deleted.length,'deleted transaction')+' to restore. ' : '') + plural(existing,'existing transaction') + ' will be skipped.' + (changed ? ' Your ledger keeps its version of ' + plural(changed,'edited transaction') + '.' : ''));
     const submit = button('Restore backup',async()=>{
-      let added = 0;
-      try {
-        if (missing.length) {
-          const result=await client.restoreEntries(missing);
-          added=result.added+result.restored;
-        }
-        if (planBox.checked) await client.savePlan(restorePlan,original.planVersion);
-      } catch (err) { throw Error(plural(added,'transaction') + ' saved locally so far. You can retry this backup. ' + (err?.message || '')); }
-      receipt={scope:original.workspaceId,rows:added,plan:planBox.checked};
-      closeDialog(); paintBackupStatus(); toast(restoreNote.textContent);
+      if (client.snapshot().workspaceId !== original.workspaceId) throw Error('The active ledger changed. Open the backup again in the ledger you want to restore.');
+      const options={name,workspaceId:original.workspaceId,expectedTombstones:original.tombstones};
+      if (planBox.checked) Object.assign(options,{plan:restorePlan,planVersion:original.planVersion});
+      const receipt = await client.restoreBackup(backup.entries,options);
+      closeDialog(); paintBackupStatus();
+      const latest=client.snapshot();
+      toast(restoreOutcome(receipt,latest.platform,latest.paired));
     },'cx-primary');
     submit.disabled = !missing.length;
     planBox.addEventListener('change',()=>{submit.disabled = !missing.length && !planBox.checked;});
     dialog('Review backup',panel(detail,planLabel,actions(button('Cancel',closeDialog),submit)));
   }
   const saveContext={client,notify:toast,openDialog:dialog,closeDialog};
-  if (!demo) backups.append(lastBackup,picker,actions(button('Export backup',()=>exportLedger(saveContext)),button('Restore backup',()=>picker.click(),'cx-subtle'),button('Export transactions CSV',()=>exportLedger(saveContext,'csv'),'cx-subtle')),restoreNote);
+  if (!demo) backups.append(lastBackup,picker,actions(button('Export backup',()=>exportLedger(saveContext)),button('Restore backup',()=>picker.click(),'cx-subtle'),button('Export transactions CSV',()=>exportLedger(saveContext,'csv'),'cx-subtle')),restoreNote,receiptDetails);
+
+  const recoveryCard = section('Ledger recovery','archive','Open the phone copy of a current or former ledger to export its entries and waiting changes.');
+  const recoveryRows = group('cx-recovery-list');
+  recoveryCard.append(recoveryRows);
+  let archived=[], recoveryGeneration=0, recoveryScope, rowsKey='';
+  function dateKey(){return new Date().toISOString().slice(0,10);}
+  async function saveRecovery(id,portable=false) {
+    if (!id || !android) throw Error('Choose a ledger stored on this phone.');
+    const archive=await client.exportRecovery(id);
+    const content=recoveryExport(archive,id,portable);
+    const filename='Daymark-'+(portable?'portable-backup-':'phone-recovery-')+dateKey()+'.json';
+    const result=await request('POST','/native/export',{filename,mimeType:'application/json',text:JSON.stringify(content,null,2)});
+    if (!result?.saved) throw Error('Android did not confirm that the file was saved.');
+    toast(portable?'Portable backup saved.':'Recovery file saved with its waiting changes.');
+  }
+  async function recoveryOptions(scope,label) {
+    const archive=await client.exportRecovery(scope);
+    if (!active) return;
+    const all=archive.pendingOperations || [];
+    const stats=el('dl','cx-recovery-stats');
+    const counts=[
+      ['Entries',archive.entries.length],
+      ['Waiting additions or restores',all.filter(op=>op.operation==='create'||op.operation==='restore').length],
+      ['Waiting edits',all.filter(op=>op.operation==='update').length],
+      ['Waiting deletions',all.filter(op=>op.operation==='delete').length],
+      ['Waiting plan changes',all.filter(op=>op.operation==='plan').length],
+      ['Unresolved conflicts',Object.keys(archive.conflicts || {}).length],
+    ];
+    for (const [name,n] of counts) stats.append(el('dt',null,name),el('dd',null,String(n)));
+    dialog('Phone ledger recovery',panel(el('strong',null,label),stats,
+      para('The recovery file contains the entries, plan, pending edits, deletions and conflict details for this ledger. Keep this file private.'),
+      actions(button('Export recovery file',()=>saveRecovery(scope),'cx-primary')),
+      para('For a reviewed restore in Daymark, export a portable backup of the current entries and plan. Pending requests to delete entries remain in the recovery file.'),
+      actions(button('Export portable backup',()=>saveRecovery(scope,true)),button('Done',closeDialog,'cx-subtle'))));
+  }
+  function paintRecovery(state) {
+    if (!android || demo) { recoveryCard.hidden=true; return; }
+    const key=JSON.stringify([state.workspaceId,state.paired,state.pending,state.entries.length,state.planVersion,archived]);
+    if (key===rowsKey) return;
+    rowsKey=key;
+    const hasCurrent=state.workspaceId && (state.paired||state.entries.length||state.pending||state.planVersion);
+    recoveryCard.hidden=!hasCurrent && !archived.length;
+    recoveryRows.replaceChildren();
+    function add(id,title,detail) {
+      const copy=group('cx-device-copy',el('strong',null,title),el('small',null,detail));
+      recoveryRows.append(group('cx-row',copy,button('Open recovery options',()=>recoveryOptions(id,title))));
+    }
+    if (hasCurrent) add(state.workspaceId,'Current phone ledger',plural(state.entries.length,'entry')+' · '+plural(state.pending,'waiting change'));
+    for (const item of archived) {
+      const suffix=(item.hostId || item.id || '').slice(-8);
+      const title='Former ledger'+(item.label?' · '+item.label:'')+(suffix?' · '+suffix:'');
+      const detail=[item.entryCount+' entries',plural(item.pending,'waiting change'),item.lastSync?'Last checked '+dateText(item.lastSync,true):''].filter(Boolean).join(' · ');
+      add(item.id,title,detail);
+    }
+  }
+  async function loadRecovery(state) {
+    if (!android||demo||!state.workspaceId) return;
+    const generation=++recoveryGeneration;
+    try {
+      const list=await client.recoveryWorkspaces();
+      if (!active||generation!==recoveryGeneration) return;
+      archived=list; paintRecovery(client.snapshot());
+    } catch(err){
+      if (active && generation===recoveryGeneration) { recoveryCard.hidden=false; inlineError(recoveryCard,err.message); }
+    }
+  }
   const conflicts = el('section','cx-card cx-conflicts');
   function compareConflict(c) {
     const heads = c.kind === 'plan' ? ['Plan on this device','Plan on Windows'] : ['This device','Windows ledger'];
@@ -391,7 +494,7 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
     status.dataset.state = stateName;
     syncTitle.textContent = demo ? 'Explore with sample data' : android ? (paired ? 'Paired with Windows' : 'This phone’s ledger') : 'Your Windows ledger';
     syncBody.textContent = demo ? 'Switch to your own ledger to pair devices, enable agents, or manage backups.' : android
-      ? (paired ? 'Changes sync when this phone can reach Daymark on your computer.' : 'Track spending on this phone, or pair with Daymark on Windows to share one ledger.')
+      ? (paired ? 'Changes sync when this phone can reach Daymark on your computer.' : 'You can work offline on this phone. Pair with Daymark on Windows to open the ledger on that computer.')
       : network?.running ? 'Phone sync is on. Paired phones can reach this computer over the same Wi-Fi.'
       : network?.enabled ? 'Phone sync is enabled and waiting for a usable network connection on this computer.'
       : 'Your records stay on this computer. Enable phone sync to share this ledger with your Android phone over the same Wi-Fi.';
@@ -411,6 +514,11 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
     const changed = JSON.stringify(snapshot.conflicts || []);
     if (changed !== conflictKey) { paintConflicts(snapshot.conflicts || []); conflictKey = changed; }
     if (!demo) paintBackupStatus(snapshot);
+    paintRecovery(snapshot);
+    if (recoveryScope!==snapshot.workspaceId) {
+      recoveryScope=snapshot.workspaceId;
+      loadRecovery(snapshot);
+    }
   }
   async function loadNetwork() {
     const state = await request('GET','/api/sync');
@@ -502,11 +610,35 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
     if (initial?.url) paste.value = pairingLink(initial);
     const connect = button('Review connection',()=>{
       const details = parsePairing(paste.value.trim() || {url:address.value,code:code.value,fingerprint:fingerprint.value});
-      confirm('Connect to this computer?', 'Pair with ' + details.url + ' and sync your ledger with that computer. Verify this address matches the one shown in Daymark on Windows.', 'Pair and sync',async()=>{
+      confirm('Connect to this computer?', 'Verify that ' + details.url + ' matches the address shown in Daymark on Windows. First-time pairing brings your phone entries into Windows. When switching computers, entries from a previously paired ledger stay in Ledger recovery.', 'Pair and sync',async()=>{
         await client.pair(details); closeDialog(); toast('Phone paired with Windows.');
       });
     },'cx-primary');
     dialog('Connect to Windows',panel(para('In Daymark on your computer, open Connections and choose Pair an Android device. Copy the one-time link here.'),field('Pairing link',paste),manual,actions(connect)));
+  }
+  function pairingChanged(previous,details,needsNewCode) {
+    const original=client.snapshot();
+    const scope=original.workspaceId;
+    const pending=plural(original.pending,'waiting change');
+    const hints=el('details','cx-details');
+    hints.append(el('summary',null,'Connection details'),
+      para('Previously paired address · '+previous.url),
+      para('Address to review · '+details.url));
+    const before=field('Current computer fingerprint',readout(previous.fingerprint || 'Unknown'));
+    const after=field('Fingerprint in the new connection',readout(details.fingerprint || 'Unknown'));
+    hints.append(before,after);
+    const proceed=()=>{
+      const instruction=needsNewCode?'Generate a fresh pairing code on Windows for the next step.':'You will review the scanned address before starting a new pairing.';
+      confirm('Switch phone ledgers?', 'This stops your current pairing. The old entries and '+pending+' stay available under Ledger recovery. A new pairing opens a separate ledger. '+instruction, 'Unpair and continue',async()=>{
+        const now=client.snapshot();
+        if (!now.paired || now.workspaceId!==scope) throw Error('The phone’s active ledger changed. Reopen Connections to review its pairing.');
+        await client.unpair();
+        await mobilePair(needsNewCode ? undefined : details);
+      },true);
+    };
+    dialog('This pairing has a new identity',panel(para('A restored or reinstalled copy of Daymark on the same computer can have a new identity. Another computer can also have a different identity. Check the address on the Windows screen before choosing a new pairing.'),
+      para('Your phone retains '+plural(original.entries.length,'entry')+' and '+pending+' for its current ledger. Export the recovery file to preserve its entries, pending edits, deletions and plan.'),
+      hints,actions(button('Export recovery file',()=>saveRecovery(scope),'cx-primary'),button('Keep current pairing',closeDialog),button('Review new pairing',proceed,'cx-subtle'))));
   }
   async function mobileAddress(initial) {
     const previous = await request('GET','/native/status');
@@ -515,14 +647,17 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
     const pin = String(previous.fingerprint || '').toLowerCase().replaceAll(':','');
     function review(details) {
       if (details.fingerprint !== pin) {
-        dialog('This is a different computer',panel(para('Its fingerprint differs from your paired computer. Your current pairing and any waiting edits are safe. Use the address or QR code from the computer holding this ledger.'),
-          actions(button('Close',closeDialog))));
+        pairingChanged(previous,details,!details.code);
         return;
       }
       const count = client.snapshot().pending;
       const waiting = count ? ' Your ' + plural(count,'waiting change') + ' will stay with this ledger.' : '';
       confirm('Update computer address?', 'Daymark will verify ' + details.url + ' with this computer’s saved fingerprint before changing the connection.' + waiting, 'Update address',async()=>{
-        await request('POST','/native/reconnect',details);
+        try { await request('POST','/native/reconnect',details); }
+        catch(error) {
+          if (error.status!==409) throw error;
+          pairingChanged(previous,details,true);return;
+        }
         closeDialog();
         toast('Computer address verified and updated.');
         await client.sync();
@@ -540,13 +675,20 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
       },'cx-primary'))));
   }
   let displayedIntent = '';
+  let checkingIntent = false;
   const checkIntent = async() => {
-    if (!android || demo || !active) return;
+    if (!android || demo || !active || checkingIntent) return;
+    checkingIntent=true;
     try {
-      const info = await request('GET','/native/pair-intent');
+      let info,legacy=false;
+      try { info=await request('POST','/native/pair-intent/consume',{}); }
+      catch(err){
+        if (![404,405].includes(err.status)) throw err;
+        info=await request('GET','/native/pair-intent');legacy=true;
+      }
       if (!info?.url || !active) return;
       const value = pairingLink(info);
-      if (value === displayedIntent) return;
+      if (legacy && value===displayedIntent) return;
       displayedIntent = value;
       if (client.snapshot().paired) {
         await mobileAddress(info);
@@ -554,15 +696,16 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
       }
       await mobilePair(info);
     } catch { /* Manual pairing is available even without an Android link intent. */ }
+    finally {checkingIntent=false;}
   };
   const grid = group('cx-grid',devicesCard,agentsCard,backups);
-  page.append(heading,hero,conflicts,grid);
+  page.append(heading,hero,conflicts,grid,recoveryCard);
   container.replaceChildren(page);
   paintGrant(); paint(snapshot);
   if (!android && !demo) {
     loadDevices().catch(err=>{if(active) inlineError(devicesCard,err.message);});
     loadNetwork().catch(err=>{if(active) inlineError(devicesCard,err.message);});
-    request('GET','/api/ai/agent-config').then(reply=>{if(active){grant=reply;paintGrant();}}).catch(err=>{if(active) inlineError(agentsCard,err.message);});
+    request('GET','/api/agent/status').then(reply=>{if(active){grant=reply;paintGrant();}}).catch(err=>{if(active) inlineError(agentsCard,err.message);});
   }
   const unsubscribe = client.subscribe(paint);
   let stopPlaid;

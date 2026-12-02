@@ -44,7 +44,18 @@ test('optional Plaid review imports checked rows once and preserves imported ent
   await click('Review bank transactions');await click('Preview transactions');
   await expect(page.getByRole('checkbox',{name:'Import Corner grocer'})).toBeDisabled();
   await expect(page.getByRole('button',{name:'Import selected'})).toBeDisabled();
+  await click('Close');await click('Review import receipt');
+  await expect(page.getByRole('dialog')).toContainText('Fictional Bank');
+  await expect(page.getByRole('button',{name:'Undo last import'})).toBeVisible();
+  await click('Close dialog');
+  await page.evaluate(async () => {
+    const {client}=await import('/client.js'), row=client.snapshot().entries.find(e=>e.label==='Pay deposit');
+    await client.deleteEntry(row.id,row.version); await client.sync();
+  });
+  await click('Review bank transactions');await click('Preview transactions');
+  await expect(page.getByRole('checkbox',{name:'Import Pay deposit'})).toBeDisabled();
+  await expect(page.locator('.plaid-detail').filter({hasText:'Previously removed'})).toBeVisible();
   await click('Close');await click('Disconnect');await click('Disconnect institution');
   expect(removed).toBe(true);
-  expect((await ledgerState(page)).entries.length).toBe(3);
+  expect((await ledgerState(page)).entries.map(e=>e.label).sort()).toEqual(['Corner grocer','Existing espresso']);
 });

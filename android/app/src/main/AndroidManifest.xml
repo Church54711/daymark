@@ -6,6 +6,7 @@
         android:theme="@style/DaymarkTheme"
         android:enableOnBackInvokedCallback="true"
         android:allowBackup="false"
+        android:dataExtractionRules="@xml/private_storage"
         android:usesCleartextTraffic="false">
         <activity
             android:name=".DaymarkActivity"

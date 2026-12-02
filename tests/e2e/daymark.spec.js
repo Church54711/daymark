@@ -186,9 +186,9 @@ test('CSV preview, duplicate checks and undo protect subsequent edits across rel
   const date = sampleEntries()[0].date;
   const csv = {
     name: 'Checking statement.csv', mimeType: 'text/csv',
-    buffer: Buffer.from('Date,Description,Amount\r\n' +
-      date + ',"Tiny tea, north",-5.75\r\n' + date + ',Weekend pay,220.00\r\n' +
-      date + ',Transfer to savings,-50.00\r\n')
+    buffer: Buffer.from('Date,Description,Amount,Transaction Type\r\n' +
+      date + ',"Tiny tea, north",-5.75,Debit\r\n' + date + ',Weekend pay,220.00,Credit\r\n' +
+      date + ',ACH ONLINE,-50.00,Internal Transfer\r\n')
   };
   const preview = async () => {
     await button(page, 'Import statement').first().click();
@@ -201,7 +201,8 @@ test('CSV preview, duplicate checks and undo protect subsequent edits across rel
   const bulk = page.getByRole('checkbox', { name: 'Select all unflagged' });
   await bulk.uncheck();
   await bulk.check();
-  await expect(page.getByRole('checkbox', {name: 'Select Transfer to savings'})).not.toBeChecked();
+  await expect(page.getByRole('checkbox', {name: 'Select ACH ONLINE'})).not.toBeChecked();
+  await expect(page.locator('.imp-row').filter({hasText:'ACH ONLINE'})).toContainText('Possible transfer');
   await button(page, 'Edit Tiny tea, north').click();
   await page.getByRole('dialog').getByRole('combobox', { name: /^Category/ }).selectOption('coffee');
   await button(page, 'Apply edits').click();
@@ -236,6 +237,29 @@ test('CSV preview, duplicate checks and undo protect subsequent edits across rel
   await expect(page.getByRole('checkbox', { name: 'Select Tiny tea, north' })).toBeDisabled();
   await button(page, 'Add 1 transaction').click();
   await expect.poll(async () => (await ledgerState(page)).entries.map(row => row.label).sort()).toEqual(['Tiny tea, corrected', 'Weekend pay']);
+  await button(page,'Done').click();
+  await page.evaluate(async () => {
+    const {client}=await import('/client.js'), row=client.snapshot().entries.find(e=>e.label==='Weekend pay');
+    await client.deleteEntry(row.id,row.version); await client.sync();
+  });
+  await preview();
+  await expect(page.locator('.imp-row').filter({hasText:'Weekend pay'})).toContainText('Previously removed');
+  await expect(page.getByRole('checkbox',{name:'Select Weekend pay'})).toBeDisabled();
+  await expect(button(page,'Add 0 transactions')).toBeDisabled();
+});
+
+test('an OFX XFER code excludes a neutral transfer from bulk selection',async({page,host})=>{
+  await openLedger(page,host.url);
+  const ofx='<OFX><STMTRS><CURDEF>USD</CURDEF><BANKACCTFROM><ACCTID>FICTITIOUS</ACCTID></BANKACCTFROM><BANKTRANLIST>'+
+    '<STMTTRN><TRNTYPE>XFER</TRNTYPE><DTPOSTED>20260304000000</DTPOSTED><TRNAMT>-15.00</TRNAMT><FITID>x1</FITID><NAME>ACH ONLINE</NAME></STMTTRN>'+
+    '<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260305000000</DTPOSTED><TRNAMT>-25.00</TRNAMT><FITID>x2</FITID><NAME>Corner grocery</NAME></STMTTRN>'+
+    '</BANKTRANLIST></STMTRS></OFX>';
+  await button(page,'Import statement').first().click();
+  await page.locator('input[type=file]').setInputFiles({name:'Fictional.ofx',mimeType:'application/x-ofx',buffer:Buffer.from(ofx)});
+  await expect(page.getByRole('checkbox',{name:'Select ACH ONLINE'})).not.toBeChecked();
+  await expect(page.locator('.imp-row').filter({hasText:'ACH ONLINE'})).toContainText('Possible transfer');
+  await button(page,'Add 1 transaction').click();
+  await expect.poll(async ()=>(await ledgerState(page)).entries.map(e=>e.label)).toEqual(['Corner grocery']);
 });
 
 test('a text-based PDF is read locally through the bundled PDF worker', async ({ browser, page, host }) => {

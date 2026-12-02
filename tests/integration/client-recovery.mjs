@@ -64,3 +64,20 @@ assert.equal(c.snapshot().conflicts.length,0);
 assert.equal(await c.importEntries(records,{name:'Annual.csv'}),1);await c.sync();
 assert.equal(c.snapshot().entries.find(e=>e.id==='owned').version,3);
 assert.equal(c.snapshot().entries.some(e=>e.id==='deleted'),false);
+
+// Backup recovery is one durable local transaction with an independent server
+// acknowledgement for each selected entry and the optionally selected plan.
+const months=await c.restoreBackup([row('backup-plus-plan',795)],{name:'Planner backup',plan:{years:14},planVersion:c.snapshot().planVersion});
+drop='/api/plan';await c.sync();
+assert.equal(c.getRestoreReceipt(months.id).acknowledged,1);
+assert.equal(c.getRestoreReceipt(months.id).queued,1);
+c=await open();assert.equal(c.getRestoreReceipt(months.id).acknowledged,2);
+assert.equal(c.snapshot().plan.years,14);
+const conflict=await c.restoreBackup([row('collision-with-pc',270)],{name:'Conflict backup'});
+await c.request('PUT','/api/entries/collision-with-pc',{baseVersion:0,entry:row('collision-with-pc',450)});
+await c.sync();assert.equal(c.getRestoreReceipt(conflict.id).conflicts,1);
+await c.resolveConflict('entry:collision-with-pc','remote',1);await c.sync();
+c=await open();assert.equal(c.snapshot().status,'synced');
+assert.equal(c.getRestoreReceipt(conflict.id).keptWindows,1);
+assert.equal(c.getRestoreReceipt(conflict.id).acknowledged,0);
+assert.equal(c.snapshot().entries.find(e=>e.id==='collision-with-pc').amountCents,450);

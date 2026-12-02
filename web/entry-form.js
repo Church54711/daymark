@@ -1,5 +1,5 @@
 import {
-  cat,
+  expenseCategoryName,
   esc,
   categoryOptions,
   expenseCategoryKeys,
@@ -139,21 +139,8 @@ export function openEntry(
     if (!f.label.value.trim()) return fail("Give this entry a description.");
     let category = f.category.value;
     if (!customLabel.hidden) {
-      const name = f.customCategory.value.trim();
-      if (
-        !name ||
-        name.toLowerCase() === "income" ||
-        name === "__proto__" ||
-        name === "constructor" ||
-        name === "prototype"
-      )
-        return fail("Choose another expense category name.");
-      category =
-        available.find(
-          (key) =>
-            cat(key)[0].toLowerCase() === name.toLowerCase() ||
-            key.toLowerCase() === name.toLowerCase(),
-        ) || name;
+      category = expenseCategoryName(f.customCategory.value, available);
+      if (!category) return fail("Choose another expense category name.");
     }
     form.dataset.busy = "1";
     try {

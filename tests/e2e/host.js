@@ -44,7 +44,11 @@ export const test = base.extend({
     }
   }, { scope: 'worker', timeout: 120_000 }],
 
-  host: async ({ hostBinary }, use) => {
+  host: isolatedHost,
+  secondHost: isolatedHost
+});
+
+async function isolatedHost({hostBinary}, use) {
     const dir = await newTemp('ledger');
     const child = spawn(hostBinary, ['-no-open', '-data-dir', dir, '-port', '0', '-sync-port', '0', '-sync-bind', '127.0.0.1'],
       { cwd: root, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
@@ -85,8 +89,7 @@ export const test = base.extend({
       await stopped;
       await removeTemp(dir);
     }
-  }
-});
+}
 
 export { expect };
 

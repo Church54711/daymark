@@ -25,7 +25,7 @@
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  padding-bottom: 26px;
+  padding-bottom: 44px;
   font-size: 0.72rem;
   color: var(--muted);
 }
@@ -142,20 +142,6 @@ dialog::backdrop {
   .overview-grid + .hero .hero-text {
     padding: 15px 19px;
   }
-  .annual-graph {
-    gap: 5px;
-  }
-  .annual-axis {
-    font-size: 0.65rem;
-    max-width: 53px;
-    overflow-wrap: anywhere;
-  }
-  .annual-month {
-    font-size: clamp(8px, 2.3vw, 12px);
-  }
-  .annual-column {
-    height: 77px;
-  }
   .spend-switch button {
     min-height: 35px;
   }
@@ -190,15 +176,6 @@ dialog::backdrop {
     font-size: clamp(19px, 5.1vw, 27px);
   }
 }
-@media (max-width: 360px) {
-  .annual-axis {
-    display: none;
-  }
-  .annual-graph {
-    grid-template-columns: 1fr;
-  }
-}
-
 .budget-glance {
   border-top: 1px solid var(--line);
   padding-top: 12px;
@@ -239,4 +216,44 @@ dialog::backdrop {
 }
 .budget-glance button {
   justify-self: start;
+}
+
+.annual-month small {
+  font-size: 0.72rem;
+  font-weight: 500;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.budget-glance[data-state="over"] > div span {
+  color: var(--warning-text);
+}
+.budget-glance[data-state="over"] progress::-webkit-progress-value {
+  background: var(--warning-text);
+}
+.budget-glance[data-state="over"] progress::-moz-progress-bar {
+  background: var(--warning-text);
+}
+@media (max-width: 760px) {
+  .annual-graph {
+    display: block;
+  }
+  .annual-axis {
+    display: none;
+  }
+  .annual-bars {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 12px 0;
+    background: none;
+  }
+  .annual-column {
+    height: 52px;
+  }
+  .annual-month {
+    font-size: 0.72rem;
+    gap: 2px;
+    min-height: 44px;
+  }
+  .annual-month small {
+    font-size: 0.65rem;
+  }
 }

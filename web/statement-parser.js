@@ -146,6 +146,16 @@ function identifyType(value) {
   return '';
 }
 
+const transferTypes = new Set([
+  'xfer','transfer','bank transfer','internal transfer','account transfer','funds transfer','balance transfer',
+  'transfer in','transfer out','transfer incoming','transfer outgoing','incoming transfer','outgoing transfer',
+  'credit card payment','card payment','payment transfer','payment to credit card'
+]);
+function transferType(value) {
+  return transferTypes.has(cleanHeader(String(value ?? '')));
+}
+const transferText = /\b(transfer (?:to|from)|credit card payment|payment thank you|payment received thank you)\b/i;
+
 export function suggestCategory(label, kind) {
   if (kind === 'income') return 'income';
   const groups = [
@@ -186,8 +196,8 @@ export function mappingError(m) {
   } else {
     if (m.amount < 0) return 'Choose the amount column.';
     fields.push(m.amount);
-    if (m.type >= 0) fields.push(m.type);
   }
+  if (m.type >= 0) fields.push(m.type);
   return new Set(fields).size < fields.length ? 'Choose a different column for each field.' : '';
 }
 
@@ -195,6 +205,7 @@ export function mapTable(table, mapping = table.mapping) {
   const reason = mappingError(mapping);
   if (reason) throw new Error(reason);
   const records = [], rejected = [];
+  const categoryColumn = table.headers.findIndex(name=>['category','bank category','transaction category'].includes(cleanHeader(name)));
   table.rows.forEach((row, index) => {
     const line = table.offsets[index], label = String(row[mapping.label] || '').trim();
     const date = parseDate(row[mapping.date], mapping.dateOrder, mapping.yearHint);
@@ -203,7 +214,8 @@ export function mapTable(table, mapping = table.mapping) {
       amount === null ? 'Check the amount columns' : !amount ? 'Zero amount' : '';
     if (error) { rejected.push({line,reason:error,example:row.join(' · ').slice(0,120)}); return; }
     const kind = amount > 0 ? 'income' : 'expense';
-    records.push({line,sourceKey:'row:' + line,date,label,kind,amountCents:Math.abs(amount),category:suggestCategory(label,kind)});
+    const transfer = transferType(row[mapping.type]) || transferType(row[categoryColumn]);
+    records.push({line,sourceKey:'row:' + line,date,label,kind,amountCents:Math.abs(amount),category:suggestCategory(label,kind),transfer});
   });
   return {records,rejected};
 }
@@ -241,8 +253,10 @@ export function parseOFX(text) {
         rejected.push({line,reason:tag(block,'CORRECTACTION') ? 'Bank correction requires manual review' : 'Missing date, description, or amount',example:label}); continue;
       }
       const kind = amount > 0 ? 'income' : 'expense', fitid = tag(block,'FITID');
+      const transfer = transferType(tag(block,'TRNTYPE')) || transferText.test(tag(block,'MEMO')) ||
+        /<(?:[\w-]+:)?(?:BANKACCTTO|CCACCTTO)(?:\s|>)/i.test(block);
       records.push({line,sourceKey:fitid && account[2] ? 'ofx:' + JSON.stringify([...account,fitid]) : 'row:' + line,
-        date,label,amountCents:Math.abs(amount),kind,category:suggestCategory(label,kind)});
+        date,label,amountCents:Math.abs(amount),kind,category:suggestCategory(label,kind),transfer});
     }
   }
   if (!transactionCount) throw new Error('No bank or credit card transactions were found in this OFX file.');
@@ -341,7 +355,7 @@ export function copyMapping(mapping, columnCount) {
   return mappingError(copy) ? null : copy;
 }
 
-export function bulkSelectable(row) { return !row.already && !row.possible && !row.transfer; }
+export function bulkSelectable(row) { return !row.already && !row.possible && !row.transfer && !row.removed && !row.blocked; }
 
 const merchantKey = label => label.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
 export function categoryHistory(entries) {
@@ -363,14 +377,16 @@ export function categoryHistory(entries) {
 }
 
 const keyFor = row => JSON.stringify([row.date,row.kind,row.amountCents,row.label.toLowerCase().replace(/\s+/g,' ').trim()]);
-export async function prepareImport(records, entries, fileDigest, history=categoryHistory(entries)) {
+export async function prepareImport(records, entries, fileDigest, {
+  history = categoryHistory(entries), manuallyDeletedIds = [], blockedEntryIds = []
+} = {}) {
   const candidates = await Promise.all(records.map(async raw => {
     const source = raw.sourceKey.startsWith('ofx:') ? raw.sourceKey : fileDigest + ':' + raw.sourceKey;
     return {...raw,id:'imp-' + (await digest(source)).slice(0,40)};
   }));
   const existing = new Set(entries.map(entry=>entry.id));
   const exact = new Set(candidates.filter(row=>existing.has(row.id)).map(row=>row.id));
-  const counts = new Map(), seen = new Set();
+  const counts = new Map(), seen = new Set(), manuallyDeleted = new Set(manuallyDeletedIds), conflicts = new Set(blockedEntryIds);
   for (const entry of entries) {
     if (exact.has(entry.id)) continue;
     const key = keyFor(entry);
@@ -379,12 +395,13 @@ export async function prepareImport(records, entries, fileDigest, history=catego
   return candidates.map(candidate=>{
     const key = keyFor(candidate), count = counts.get(key) || 0;
     const already = exact.has(candidate.id) || seen.has(candidate.id);
-    const possible = !already && count > 0;
+    const removed = manuallyDeleted.has(candidate.id), blocked = conflicts.has(candidate.id);
+    const possible = !already && !removed && !blocked && count > 0;
     if (possible) counts.set(key,count - 1);
     seen.add(candidate.id);
-    const transfer = /\b(transfer (?:to|from)|credit card payment|payment thank you|payment received thank you)\b/i.test(candidate.label);
+    const transfer = candidate.transfer || transferText.test(candidate.label);
     const categoryHint = history(candidate.label,candidate.kind);
-    return {...candidate,category:categoryHint || candidate.category,categoryHint,already,possible,transfer,
-      selected:bulkSelectable({already,possible,transfer})};
+    const flags = {already,possible,transfer,removed,blocked};
+    return {...candidate,category:categoryHint || candidate.category,categoryHint,...flags,selected:bulkSelectable(flags)};
   });
 }

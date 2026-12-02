@@ -13,7 +13,7 @@ test('agent access is opt-in, inspectable and revocable; backups restore new row
   await expect(page.locator('.cx-plaid-slot')).toContainText('Plaid');
   await capture(page,'desktop-connections');
   await btn('Set up agent access').click();
-  await expect(page.getByRole('dialog')).toContainText('read, edit, and delete');
+  await expect(page.getByRole('radio',{name:/Analysis only/i})).toBeChecked();
   await btn('Enable agent access').click();
   const config = JSON.parse(await page.getByLabel('MCP server configuration').inputValue());
   expect(config.mcpServers.daymark.args).toContain('-mcp');
@@ -26,7 +26,26 @@ test('agent access is opt-in, inspectable and revocable; backups restore new row
     return response.status;
   });
   expect(await verifyGrant()).toBe(200);
-  const stored = await tokenField.inputValue();
+  const readToken = await tokenField.inputValue();
+  const writeProbe = token => page.evaluate(async token => {
+    const entry={id:'scope-probe',kind:'expense',category:'other',label:'Scope check',amountCents:190,date:'2025-06-12'};
+    return (await fetch('/api/entries/scope-probe',{method:'PUT', headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({entry,baseVersion:0})})).status;
+  },token);
+  expect(await writeProbe(readToken)).toBe(403);
+  await btn('Close dialog').click();
+  await btn('Change permissions').click();
+  await page.getByRole('radio',{name:/Read and edit/i}).check();
+  await btn('Save permissions').click();
+  await expect(page.getByLabel('MCP server configuration')).toBeVisible();
+  await page.getByText('Direct API access',{exact:true}).click();
+  await btn('Reveal API token').click();
+  const stored=await tokenField.inputValue();
+  expect(stored).not.toBe(readToken);
+  expect(await writeProbe(readToken)).toBe(401);
+  expect(await writeProbe(stored)).toBe(200);
+  await page.evaluate(async token=>{
+    await fetch('/api/entries/scope-probe',{method:'DELETE', headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({baseVersion:1})});
+  },stored);
   await btn('Close dialog').click();
   await btn('Revoke access').click();
   await page.getByRole('dialog').getByRole('button',{name:'Revoke access',exact:true}).click();

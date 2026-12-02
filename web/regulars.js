@@ -1,6 +1,7 @@
 import {
   cat,
   categoryOptions,
+  expenseCategoryName,
   esc,
   expenseCategoryKeys,
   icon,
@@ -88,7 +89,7 @@ export function mountRegulars(
       (rule ? (rule.amountCents / 100).toFixed(2) : "") +
       '"></label>' +
       '<label>Type<select name="kind"><option value="expense">Expense</option><option value="income">Income</option></select></label></div>' +
-      '<label>Category<select name="category"></select></label><div class="field-grid"><label>Day of month<input type="number" name="day" min="1" max="31" required value="' +
+      '<label>Category<select name="category"></select></label><label data-new-category-name hidden>New category name<input name="newCategoryName" maxlength="80" placeholder="e.g. Art supplies"></label><div class="field-grid"><label>Day of month<input type="number" name="day" min="1" max="31" required value="' +
       (rule?.day || new Date().getDate()) +
       '"></label>' +
       '<label>Starting month<input type="month" name="startMonth" min="1000-01" max="9999-12" required value="' +
@@ -97,6 +98,14 @@ export function mountRegulars(
       '<p class="regular-help">Daymark waits for you to record each payment. Days 29–31 fall on the last day of shorter months.</p><p class="form-error" role="alert" hidden></p><div class="form-actions"></div>';
     const f = form.elements;
     f.kind.value = rule?.kind || "expense";
+    const custom = form.querySelector("[data-new-category-name]");
+    f.category.onchange = () => {
+      const creating =
+        !!f.category.selectedOptions[0]?.hasAttribute("data-new-category");
+      custom.hidden = !creating;
+      f.newCategoryName.required = creating;
+      if (creating) f.newCategoryName.focus();
+    };
     function chooseCategory() {
       f.category.innerHTML =
         f.kind.value === "income"
@@ -107,7 +116,8 @@ export function mountRegulars(
                 : rule?.category || "housing",
               false,
               keys,
-            );
+            ) + '<option data-new-category value="">Create category…</option>';
+      f.category.onchange();
       f.category.disabled = f.kind.value === "income";
     }
     chooseCategory();
@@ -157,10 +167,14 @@ export function mountRegulars(
       err.hidden = true;
       save.disabled = true;
       try {
+        const category = custom.hidden
+          ? f.category.value
+          : expenseCategoryName(f.newCategoryName.value, keys);
+        if (!category) throw Error("Choose another expense category name.");
         const next = {
           id: rule?.id || crypto.randomUUID(),
           kind: f.kind.value,
-          category: f.category.value,
+          category,
           label: f.label.value.trim(),
           amountCents: Math.round(f.amount.valueAsNumber * 100),
           day: f.day.valueAsNumber,

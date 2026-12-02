@@ -1,6 +1,6 @@
 import { bulkSelectable, categoryHistory, copyMapping, decodeStatement, digest, layoutSignature, mapTable,
   mappingError, parseCSV, parseDate, parseMoney, parseOFX, prepareImport, readPDF, suggestCategory } from './statement-parser.js';
-import { cat, expenseCategoryKeys } from './ledger-ui.js';
+import { cat, expenseCategoryKeys, expenseCategoryName } from './ledger-ui.js';
 
 const layoutsKey = 'daymark.import.column-layouts.v1';
 const money = new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'});
@@ -61,6 +61,7 @@ export function receiptStatus(receipt, state) {
   } else {
     if (receipt.saved) parts.push(plural(receipt.saved,'transaction')+(state.status==='sample' ? ' added to the sample ledger' : ' saved to Windows'));
     if (receipt.queued) parts.push(plural(receipt.queued,'transaction')+' saved on this device, '+pending);
+    if (receipt.skipped) parts.push(plural(receipt.skipped,'transaction')+' outside this undo receipt');
   }
   if (receipt.conflicts) parts.push(plural(receipt.conflicts,'sync conflict')+' to review in Connections');
   return parts.join(' · ') || (receipt.undoRequested ? 'Undo complete' : 'Saved on this device');
@@ -78,16 +79,24 @@ function icon(name) {
   return svg;
 }
 
-export async function openImport({client,onDone,openDialog,closeDialog}) {
+export async function openImport({client,onDone,openDialog,closeDialog,receiptOnly=false}) {
   const panel = el('div','statement-import');
   const message = el('div','imp-live');
   message.setAttribute('role','status');
   let current, page = 0, busy = false, stage = 'choose';
   let rows = [], rejected = [], categories = [], merchantHint, receiptArea, successReceiptID;
-  openDialog('Import a statement', panel, {wide:true});
+  openDialog(receiptOnly ? 'Import receipt' : 'Import a statement', panel, {wide:!receiptOnly});
   const unsubscribe = client.subscribe(state=>{ if (receiptArea) renderReceipt(state); });
   panel.closest('dialog')?.addEventListener('close',unsubscribe,{once:true});
-  choose();
+  start();
+
+  function start() {
+    if (!receiptOnly) {choose();return;}
+    reset('receipt');
+    if (!client.snapshot().lastImport) panel.append(info('No import has been recorded on this device.'));
+    showReceipt();
+    panel.append(message,actions(button('Done',closeDialog,true)));
+  }
 
   function reset(contentStage) {
     if (stage !== contentStage) panel.closest('dialog')?.scrollTo({top:0});
@@ -133,7 +142,7 @@ export async function openImport({client,onDone,openDialog,closeDialog}) {
     if (area.hidden) return;
     const hadFocus = area.contains(document.activeElement);
     const label = el('div','imp-receipt-copy');
-    if (stage === 'choose') {
+    if (stage === 'choose' || stage === 'receipt') {
       label.append(el('strong','','Last import on this device'),el('span','',r.name+' · '+plural(r.count,'transaction')));
     }
     label.append(el('small','',receiptStatus(r,state)));
@@ -159,15 +168,15 @@ export async function openImport({client,onDone,openDialog,closeDialog}) {
       try {
         await client.undoLastImport(receipt.id);
         if (panel.isConnected) {
-          choose();
+          start();
           const state = client.snapshot();
           if (!state.lastImport) showMessage('Undo recorded on this device.');
           else panel.querySelector('.imp-receipt')?.scrollIntoView({block:'nearest'});
         }
-      } catch (err) { choose(); showMessage(err.message || 'Undo could not be saved. Try again.'); }
+      } catch (err) { start(); showMessage(err.message || 'Undo could not be saved. Try again.'); }
       finally { busy=false; }
     },true);
-    panel.append(message,actions(button('Keep transactions',choose),confirm));
+    panel.append(message,actions(button('Keep transactions',start),confirm));
     confirm.focus();
   }
   async function load(file) {
@@ -223,7 +232,8 @@ export async function openImport({client,onDone,openDialog,closeDialog}) {
       addColumn('Date', 'date'); addColumn('Description', 'label');
       form.append(field('Amount format', select(modeOpts, m.mode, v=>{m.mode=v; mapping();})));
       if (m.mode === 'split') { addColumn('Money out (debit)','debit',optional); addColumn('Money in (credit)','credit',optional); }
-      else { addColumn('Amount','amount'); addColumn('Transaction type (optional)','type',optional); }
+      else addColumn('Amount','amount');
+      addColumn('Transaction type (optional)','type',optional);
     }
     if (m.mode === 'signed') form.append(field(isPDF ? 'Unsigned amounts mean' : 'Positive amounts mean',select(directionOpts,m.positive,v=>{m.positive=v;updateSample();})));
     form.append(field('Date order',select(dateOpts,m.dateOrder,v=>{m.dateOrder=v;updateSample();})));
@@ -265,10 +275,10 @@ export async function openImport({client,onDone,openDialog,closeDialog}) {
   async function prepare() {
     const result = current.direct || mapTable(current.table);
     rejected = [...(current.table?.rejected || []),...result.rejected];
-    const {entries,plan} = client.snapshot();
+    const {entries,plan,manuallyDeletedIds,blockedEntryIds} = client.snapshot();
     merchantHint = categoryHistory(entries);
     categories = [...expenseCategoryKeys(entries,plan),'income'].map(key=>[key,cat(key)[0]]);
-    rows = await prepareImport(result.records,entries,current.fileDigest,merchantHint);
+    rows = await prepareImport(result.records,entries,current.fileDigest,{history:merchantHint,manuallyDeletedIds,blockedEntryIds});
     page = 0;
     if (panel.isConnected) {
       review();
@@ -286,13 +296,16 @@ export async function openImport({client,onDone,openDialog,closeDialog}) {
     summary.append(label,totals);
     const go = button('Add transactions',save,true);
     const back = button(current.table ? 'Back to columns' : 'Choose another file',()=>current.table ? mapping() : choose());
-    const dupeCount = rows.filter(x=>x.already || x.possible).length, transferCount = rows.filter(x=>x.transfer && !x.already && !x.possible).length;
+    const available = rows.filter(x=>!x.removed && !x.blocked);
+    const dupeCount = available.filter(x=>x.already || x.possible).length, transferCount = available.filter(x=>x.transfer && !x.already && !x.possible).length;
     if (dupeCount || transferCount) {
       const reasons=[];
       if (dupeCount) reasons.push(plural(dupeCount,'duplicate match'));
       if (transferCount) reasons.push(plural(transferCount,'possible transfer'));
       panel.append(info(reasons.join(' and ') + '. Choose possible duplicates and transfers individually.'));
     }
+    const keptOut = rows.length - available.length;
+    if (keptOut) panel.append(info(plural(keptOut,'transaction')+' excluded due to a prior removal or sync conflict.'));
     if (current.table?.format === 'pdf') panel.append(info('PDF preview includes recognized transaction lines only. Compare this list with your statement.'));
     panel.append(summary,list);
     const pages = Math.max(1,Math.ceil(rows.length/PER_PAGE));
@@ -332,7 +345,8 @@ export async function openImport({client,onDone,openDialog,closeDialog}) {
   }
   function renderRow(row,list,refresh) {
     const wrap = el('div','imp-row'), main = el('div','imp-row-main'), summary = el('div','imp-row-copy');
-    const checked = el('input'); checked.type = 'checkbox'; checked.checked = row.selected; checked.disabled = row.already;
+    const locked = row.already || row.removed || row.blocked;
+    const checked = el('input'); checked.type = 'checkbox'; checked.checked = row.selected; checked.disabled = locked;
     checked.setAttribute('aria-label','Select ' + row.label);
     const title = el('strong','',row.label), detail = el('span','');
     const amount = el('span','imp-amount');
@@ -341,12 +355,14 @@ export async function openImport({client,onDone,openDialog,closeDialog}) {
     edit.setAttribute('aria-expanded','false'); edit.append(icon('edit'));
     summary.append(title,detail);
     main.append(checked,summary,amount);
-    if (!row.already) main.append(edit);
-    summary.addEventListener('click',()=>{ if (!row.already) edit.click(); });
+    if (!locked) main.append(edit);
+    summary.addEventListener('click',()=>{ if (!locked) edit.click(); });
     const editor = el('div','imp-editor'); editor.hidden = true;
     function rowUpdate() {
       title.textContent = row.label; detail.textContent = displayDate(row.date) + ' · ' + cat(row.category)[0];
-      if (row.already) detail.textContent += ' · Already added';
+      if (row.blocked) detail.textContent += ' · Sync conflict';
+      else if (row.removed) detail.textContent += ' · Previously removed';
+      else if (row.already) detail.textContent += ' · Already added';
       else if (row.possible) detail.textContent += ' · Possible duplicate';
       else if (row.transfer) detail.textContent += ' · Possible transfer';
       amount.textContent = (row.kind === 'income' ? '+' : '−') + fmt(row.amountCents);
@@ -356,19 +372,23 @@ export async function openImport({client,onDone,openDialog,closeDialog}) {
       edit.setAttribute('aria-label','Edit ' + row.label);
     }
     checked.addEventListener('change',()=>{row.selected=checked.checked; rowUpdate(); refresh();});
-    if (!row.already) {
-      const label = el('input'); label.type='text'; label.maxLength=160; label.value=row.label;
+    if (!locked) {
+      const label = el('input'); label.type='text'; label.maxLength=180; label.value=row.label;
       const date = el('input'); date.type='date'; date.value=row.date;
       const amt = el('input'); amt.type='text'; amt.inputMode='decimal'; amt.value=(row.amountCents/100).toFixed(2);
       const kind = select([['expense','Expense'],['income','Income']],row.kind);
-      const category = select(categories,row.category);
+      const category = select([...categories,['','Create category…']],row.category);
+      const custom = el('input'); custom.type='text'; custom.maxLength=80; custom.placeholder='e.g. Art supplies';
+      const customField = field('New category name',custom);
       function syncCategories() {
         for (const opt of category.options) {
           opt.hidden = (opt.value === 'income') !== (kind.value === 'income');
           opt.disabled = opt.hidden;
         }
         category.disabled = kind.value === 'income';
+        customField.hidden = category.value !== '' || category.disabled;
       }
+      category.addEventListener('change',()=>{syncCategories(); if (!customField.hidden) custom.focus();});
       const hint = el('small','imp-category-hint');
       function updateHint() {
         const prior = merchantHint(label.value,kind.value);
@@ -382,13 +402,29 @@ export async function openImport({client,onDone,openDialog,closeDialog}) {
       const commit = button('Apply edits',()=>{
         const val = parseMoney(amt.value);
         if (!label.value.trim() || !parseDate(date.value) || val === null || val <= 0) {errors.textContent = 'Enter a description, a valid date, and an amount greater than zero.';return;}
-        Object.assign(row,{label:label.value.trim(),date:date.value,amountCents:val,kind:kind.value,category:category.value});
+        let categoryKey = category.value;
+        if (!customField.hidden) {
+          categoryKey = expenseCategoryName(custom.value,categories.map(([id])=>id));
+          if (!categoryKey) {
+            errors.textContent='Choose another expense category name, up to 80 characters.'; custom.focus();return;
+          }
+          if (!categories.some(([id])=>id===categoryKey)) {
+            categories.push([categoryKey,categoryKey]);
+            for (const menu of panel.querySelectorAll('select[aria-label="Category"]')) {
+              const option=el('option','',categoryKey);option.value=categoryKey;
+              option.disabled=option.hidden=menu.disabled;
+              menu.insertBefore(option,menu.lastElementChild);
+            }
+          }
+          category.value=categoryKey; syncCategories();
+        }
+        Object.assign(row,{label:label.value.trim(),date:date.value,amountCents:val,kind:kind.value,category:categoryKey});
         errors.textContent=''; editor.hidden=true; edit.setAttribute('aria-expanded','false'); rowUpdate(); refresh(); edit.focus();
       });
       const categoryField=field('Category',category);
       category.setAttribute('aria-label','Category');
       categoryField.append(hint);
-      editor.append(field('Description',label),field('Date',date),field('Amount ($)',amt),field('Type',kind),categoryField,commit,errors);
+      editor.append(field('Description',label),field('Date',date),field('Amount ($)',amt),field('Type',kind),categoryField,customField,commit,errors);
     }
     rowUpdate(); wrap.append(main,editor); list.append(wrap);
   }
@@ -414,6 +450,7 @@ export async function openImport({client,onDone,openDialog,closeDialog}) {
         reset('complete');
         const well = el('div','imp-done'), badge = el('div','imp-file-icon'); badge.append(icon('check'));
         well.append(badge,heading(plural(saved,'transaction') + ' added',current.name),button('Done',()=>{closeDialog();},true));
+        if (saved < entries.length) well.append(info(plural(entries.length-saved,'selection')+' skipped because the ledger changed during review.'));
         panel.append(well);
         showReceipt();
       }

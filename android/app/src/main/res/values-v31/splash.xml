@@ -1,3 +1,13 @@
 <resources>
     <bool name="daymark_defer_preview">false</bool>
+    <style name="DaymarkLight" parent="DaymarkLightBase">
+        <item name="android:windowSplashScreenBackground">@color/daymark_light_page</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+    <style name="DaymarkDark" parent="DaymarkDarkBase">
+        <item name="android:windowSplashScreenBackground">@color/daymark_dark_page</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
 </resources>

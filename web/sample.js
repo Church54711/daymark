@@ -70,6 +70,8 @@ export function sampleClient(platform) {
     status: "sample",
     pending: 0,
     conflicts: [],
+    manuallyDeletedIds: [],
+    blockedEntryIds: [],
     demo: true,
     paired: false,
   };
@@ -115,7 +117,9 @@ export function sampleClient(platform) {
       return saved;
     },
     async importEntries(entries, options = {}) {
-      const added = appendEntries(entries);
+      const added = appendEntries(
+        entries.filter((row) => !state.manuallyDeletedIds.includes(row.id)),
+      );
       if (added.length && options.name) {
         receiptEntries = added;
         state.lastImport = {
@@ -137,9 +141,19 @@ export function sampleClient(platform) {
       return added.length;
     },
     async restoreEntries(entries) {
-      const added = appendEntries(entries).length;
+      const accepted = appendEntries(entries);
+      const restored = accepted.filter((id) =>
+        state.manuallyDeletedIds.includes(id),
+      ).length;
+      state.manuallyDeletedIds = state.manuallyDeletedIds.filter(
+        (id) => !accepted.includes(id),
+      );
       broadcast();
-      return { added, restored: 0, skipped: entries.length - added };
+      return {
+        added: accepted.length - restored,
+        restored,
+        skipped: entries.length - accepted.length,
+      };
     },
     async undoLastImport(id) {
       if (state.lastImport?.id !== id || state.lastImport.undoRequested)
@@ -161,6 +175,8 @@ export function sampleClient(platform) {
       return { removed: removed.length, skipped };
     },
     async deleteEntry(id) {
+      if (state.entries.some((row) => row.id === id))
+        state.manuallyDeletedIds.push(id);
       state.entries = state.entries.filter((e) => e.id !== id);
       broadcast();
     },

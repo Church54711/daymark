@@ -51,7 +51,6 @@ func registerAI(mux *http.ServeMux, dataDir string) {
 	mux.HandleFunc("/api/ai/config", service.config)
 	mux.HandleFunc("/api/ai/ask", service.ask)
 	mux.HandleFunc("/api/ai/models", service.models)
-	mux.HandleFunc("/api/ai/agent-config", service.agentConfig)
 }
 
 func aiJSON(w http.ResponseWriter, status int, v any) {

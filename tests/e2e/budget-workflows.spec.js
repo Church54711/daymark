@@ -52,12 +52,17 @@ test('year spending shows twelve months, and a month opens the matching entries'
   await expect(chart.getByRole('button')).toHaveCount(12);
   const july = chart.getByRole('button', { name: new RegExp('July ' + year) });
   await expect(july).toHaveAccessibleName(/\$1,977\.90 spent/);
+  await expect(july.locator('small')).toHaveText('$1.98K');
   await expect(chart).toContainText('July');
   await capture(page, 'desktop-annual-spending', { fullPage: true });
   await withMobileLedger(browser, host, historicalEntries(year), {}, async mobile => {
     await button(mobile, 'Year').click();
     await button(mobile, 'Previous period').click();
     await mobile.locator('.annual-panel').scrollIntoViewIfNeeded();
+    const months=mobile.locator('.annual-month');
+    const positions=await months.evaluateAll(items=>items.map(item=>item.offsetTop));
+    expect(new Set(positions).size).toBe(2);
+    await expect(months.nth(6).locator('small')).toBeVisible();
     await capture(mobile, 'mobile-annual-spending');
     expect(await mobile.locator('html').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
     await mobile.locator('.annual-panel').getByRole('button', { name: new RegExp('July ' + year) }).click();
@@ -85,6 +90,9 @@ test('monthly category limits persist and react to the selected month', async ({
   await button(page, 'Monthly budgets').click();
   const category = page.getByRole('combobox', { name: 'Category', exact: true });
   const limit = page.getByLabel('Monthly limit');
+  await expect(category).toHaveValue('');
+  await expect(limit).toBeEmpty();
+  await expect(button(page,'Set target')).toBeVisible();
   for (const [key, amount] of [['coffee','10'], ['groceries','300'], ['dining','125']]) {
     await category.selectOption(key);
     await limit.fill(amount);
@@ -122,6 +130,30 @@ test('monthly category limits persist and react to the selected month', async ({
   await picker.fill(prior[0] + '-' + String(prior[1]).padStart(2,'0'));
   await expect(page.getByRole('button', { name: /Edit Groceries target/i })).toBeVisible();
   await expect(page.getByText('$10.00 left', { exact: true })).toBeVisible();
+  await button(page,'Edit Groceries target').click();
+  await expect(page.getByRole('heading',{name:'Edit category target'})).toBeVisible();
+  await expect(limit).toHaveValue('300');
+  await limit.fill('315');
+  await button(page,'Update target').click();
+  await expect.poll(async ()=>(await ledgerState(page)).plan.monthlyLimits.groceries).toBe(31500);
+});
+
+test('an archived forecast clearly identifies its year and can be updated from Overview',async ({page,host})=>{
+  await page.goto(host.url);
+  await expect(button(page,'Explore sample ledger')).toBeVisible();
+  const year=Number(sampleEntries()[0].date.slice(0,4));
+  const oldDate=(year-1)+'-08-01';
+  await seedLedger(page,sampleEntries(),{savingsStartDate:oldDate});
+  await expect(page.locator('.hero')).toContainText('Previous year’s forecast');
+  await expect(page.locator('.hero')).toContainText('December 31, '+(year-1));
+  await button(page,'Update forecast').click();
+  await expect(page.getByLabel('Balance as of')).toHaveValue(oldDate);
+  await page.getByLabel('Balance as of').fill(year+'-01-01');
+  await button(page,'Save plan').click();
+  await expect.poll(async ()=>(await ledgerState(page)).plan.savingsStartDate).toBe(year+'-01-01');
+  await navigate(page,'Overview');
+  await expect(page.locator('.hero')).toContainText('Year-end outlook');
+  await expect(page.locator('.hero')).toContainText('December 31, '+year);
 });
 
 test('a new expense category is available for reuse, filtering and budgeting', async ({ page, host }) => {

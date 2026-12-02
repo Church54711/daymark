@@ -78,6 +78,8 @@ export function mountMonthlyBudgets(container,{client,notify,anchor}) {
     const key = selectedCategory();
     original = Object.hasOwn(snapshot.plan?.monthlyLimits || {},key) ? snapshot.plan.monthlyLimits[key] : undefined;
     amount.value = original ? String(original / 100) : "";
+    form.querySelector("h2").textContent = original ? "Edit category target" : "Set a category target";
+    form.querySelector("[type=submit]").textContent = original ? "Update target" : "Set target";
     showError("");
     if (moveFocus) (adding ? custom : amount).focus();
   }
@@ -111,6 +113,7 @@ export function mountMonthlyBudgets(container,{client,notify,anchor}) {
       snapshot = client.snapshot();
       confirmKey = null;
       render();
+      custom.value = "";
       category.value = cents === null ? "" : key;
       loadEditor();
       notify?.(cents === null ? "Monthly target removed" : "Monthly target saved");
@@ -129,7 +132,10 @@ export function mountMonthlyBudgets(container,{client,notify,anchor}) {
     const cents = Math.round(amount.valueAsNumber * 100);
     void storeTarget(key,cents,original);
   };
-  category.onchange = () => loadEditor(true);
+  category.onchange = () => {
+    if (category.selectedOptions[0]?.hasAttribute("data-new")) custom.value = "";
+    loadEditor(true);
+  };
   custom.addEventListener("input", () => {
     // Typing the name of an existing target must not overwrite it silently.
     original = undefined;

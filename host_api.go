@@ -10,7 +10,6 @@ import (
 	"maps"
 	"net"
 	"net/http"
-	"os"
 	"reflect"
 	"sort"
 	"strings"
@@ -20,6 +19,7 @@ import (
 )
 
 type financeHost struct {
+	agentMu     sync.RWMutex
 	syncService *deviceListener
 	quit        func()
 	store       *ledgerStore
@@ -125,6 +125,13 @@ func (h *financeHost) handler(desktop bool) http.Handler {
 			bearer = ""
 		}
 		role := h.role(bearer, desktop)
+		if (role == "agent-read" || role == "agent-write") && r.Method != "GET" {
+			// A downgrade or revocation waits for previously authorized
+			// operations to finish, then applies to every subsequent request.
+			h.agentMu.RLock()
+			defer h.agentMu.RUnlock()
+			role = h.role(bearer, desktop)
+		}
 		if role == "" {
 			hostError(w, 401, "Reconnect your device or reopen the Windows app.")
 			return
@@ -132,6 +139,8 @@ func (h *financeHost) handler(desktop bool) http.Handler {
 		switch {
 		case path == "/api/state" && r.Method == "GET":
 			h.state(w, role == "device")
+		case role == "agent-read":
+			hostError(w, 403, "This agent has analysis-only access. Change its permissions to Read and edit in Daymark’s Connections to modify the ledger.")
 		case path == "/api/device-info" && role == "device" && r.Method == "GET":
 			h.store.mu.Lock()
 			id := h.store.data.HostID
@@ -167,10 +176,10 @@ func (h *financeHost) handler(desktop bool) http.Handler {
 			h.devices(w)
 		case strings.HasPrefix(path, "/api/devices/") && r.Method == "DELETE":
 			h.removeDevice(w, strings.TrimPrefix(path, "/api/devices/"))
-		case path == "/api/agent" && r.Method == "GET":
-			h.agent(w, true)
+		case path == "/api/agent" && (r.Method == "GET" || r.Method == "PUT"), path == "/api/agent/status" && r.Method == "GET":
+			h.manageAgent(w, r)
 		case path == "/api/agent/revoke" && r.Method == "POST":
-			h.agent(w, false)
+			h.manageAgent(w, r)
 		case path == "/api/host/quit" && r.Method == "POST":
 			sendJSON(w, 200, map[string]bool{"ok": true})
 			if h.quit != nil {
@@ -195,7 +204,7 @@ func (h *financeHost) role(token string, desktop bool) string {
 	defer h.store.mu.Unlock()
 	if desktop {
 		if tokenEqual(token, h.store.data.AgentToken) {
-			return "agent"
+			return "agent-" + agentAccess(h.store.data)
 		}
 		return ""
 	}
@@ -495,26 +504,4 @@ func (h *financeHost) removeDevice(w http.ResponseWriter, id string) {
 		return
 	}
 	sendJSON(w, 200, map[string]bool{"ok": true})
-}
-
-func (h *financeHost) agent(w http.ResponseWriter, grant bool) {
-	h.store.mu.Lock()
-	defer h.store.mu.Unlock()
-	d := h.store.data
-	if !grant || d.AgentToken == "" {
-		d.AgentToken = ""
-		if grant {
-			d.AgentToken = randomToken()
-		}
-		if err := h.store.save(d); err != nil {
-			saveFailure(w)
-			return
-		}
-	}
-	if !grant {
-		sendJSON(w, 200, map[string]bool{"ok": true})
-		return
-	}
-	exe, _ := os.Executable()
-	sendJSON(w, 200, map[string]string{"url": "http://" + h.desktopAddr, "token": d.AgentToken, "executable": exe, "profile": h.dataDir})
 }

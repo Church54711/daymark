@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {backupDue,makeBackup,pairingLink,parsePairing,previewBackup,readBackup,transactionCSV} from '../web/connections-data.js';
+import {backupDue,makeBackup,pairingLink,parsePairing,previewBackup,readBackup,recoveryExport,restoreOutcome,transactionCSV} from '../web/connections-data.js';
 import qrCode from '../web/vendor/qrcode.js';
 
 const plan = {startingCents:-20, monthlyIncomeCents:100_000, monthlyExpenseCents:50_000,
@@ -99,4 +99,39 @@ test('backup reminders require real records and respect confirmed saves and week
   assert.equal(backupDue(ledger,{savedAt:'2025-04-01T12:00:00Z'},now),true);
   assert.equal(backupDue(ledger,{snoozedAt:'2025-04-25T12:00:00Z'},now),false);
   assert.equal(backupDue(ledger,{snoozedAt:'2025-04-24T12:00:00Z'},now),true);
+});
+
+test('restore confirmation belongs to those operations even if the ledger later reports an empty queue',()=>{
+  const settled={total:2,acknowledged:2,queued:0,skipped:1,conflicts:0,changed:0,keptWindows:0};
+  assert.equal(restoreOutcome(settled,'windows',true),'Confirmed on Windows. 1 record skipped.');
+  const mixed={...settled,total:3,acknowledged:1,queued:1,keptWindows:1};
+  const progress=restoreOutcome(mixed,'android',true);
+  assert.match(progress,/1 change confirmed on Windows/);
+  assert.match(progress,/1 change waiting for Windows confirmation/);
+  assert.match(progress,/kept the Windows version for 1 change/);
+  assert.doesNotMatch(progress,/^Confirmed on Windows\./);
+  const lost={...settled,total:1,acknowledged:0,keptWindows:1,skipped:0};
+  assert.equal(restoreOutcome(lost,'windows',true),'You kept the Windows version for 1 change.');
+  assert.match(restoreOutcome({...lost,keptWindows:0,changed:1},'windows',true),/superseded/);
+  assert.match(restoreOutcome({...lost,keptWindows:0,conflicts:1},'windows',true),/awaiting a decision/);
+  assert.match(restoreOutcome({...lost,keptWindows:0,queued:1},'android',false),/saved on this phone/);
+});
+
+test('identity-specific recovery retains deletion intent and plan edits, with a separate portable export',()=>{
+  const previous={workspaceId:'android:old:ledger-a',format:'daymark-workspace-recovery',version:1,planVersion:4,
+    entries:[coffee],plan,conflicts:{},tombstones:{former:3},token:'omit',pendingOperations:[
+      {operation:'delete',id:'former',before:{...coffee,id:'former'},value:null,baseVersion:2,opId:'op1'},
+      {operation:'plan',id:'plan',value:plan,baseVersion:3,opId:'op2'},
+    ]};
+  const complete=recoveryExport(previous,previous.workspaceId);
+  assert.deepEqual(complete.pendingOperations,previous.pendingOperations);
+  assert.deepEqual(complete.tombstones,{former:3});
+  assert.equal(complete.token,undefined);
+  assert.throws(()=>recoveryExport(previous,'android:new:ledger-b'),/selected ledger/);
+  assert.throws(()=>readBackup(JSON.stringify(complete)),/original ledger/);
+  const portable=recoveryExport(previous,previous.workspaceId,true);
+  assert.equal(portable.format,'daymark-ledger');
+  assert.equal(portable.pendingOperations,undefined);
+  assert.equal(portable.workspaceId,undefined);
+  assert.equal(readBackup(JSON.stringify(portable)).entries[0].id,coffee.id);
 });

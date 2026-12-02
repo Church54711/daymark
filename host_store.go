@@ -151,6 +151,7 @@ type ledgerFile struct {
 	PlanVersion int64                   `json:"planVersion"`
 	Devices     map[string]pairedDevice `json:"devices"`
 	AgentToken  string                  `json:"agentToken,omitempty"`
+	AgentScope  string                  `json:"agentScope,omitempty"`
 }
 
 type ledgerStore struct {

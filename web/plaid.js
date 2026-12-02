@@ -1,3 +1,5 @@
+import { openImport } from './imports.js';
+
 const money = new Intl.NumberFormat('en-US', {style:'currency',currency:'USD'});
 const shortDate = new Intl.DateTimeFormat('en-US', {month:'short', day:'numeric', year:'numeric'});
 const element = (name, cls, text) => {
@@ -12,15 +14,19 @@ const field = (title,input) => { const node=element('label','cx-field'); node.ap
 const input = type => { const node=element('input','cx-input'); node.type=type; node.autocomplete='off'; return node; };
 const localDay = date => [date.getFullYear(),String(date.getMonth()+1).padStart(2,'0'),String(date.getDate()).padStart(2,'0')].join('-');
 const signature = e => [e.date,e.kind,e.amountCents].join('|');
-export function reviewPlaidRows(rows, entries) {
+export function reviewPlaidRows(rows, entries, {manuallyDeletedIds = [],blockedEntryIds = []} = {}) {
   const byId = new Set(entries.map(e=>e.id)), byValue = new Map();
+  const deleted = new Set(manuallyDeletedIds), conflicts = new Set(blockedEntryIds);
   for (const entry of entries) {
     const key = signature(entry);
     if (!byValue.has(key)) byValue.set(key,entry.label);
   }
   return rows.map(entry=>{
     const existing = byId.has(entry.id), match = byValue.get(signature(entry));
-    return { entry, existing, match, selected: !existing && !entry.transfer && !entry.reviewCredit && !match };
+    const removed = deleted.has(entry.id), blocked = conflicts.has(entry.id);
+    const locked = existing || removed || blocked;
+    byId.add(entry.id);
+    return { entry, existing, match, removed, blocked, locked, selected: !locked && !entry.transfer && !entry.reviewCredit && !match };
   });
 }
 
@@ -130,29 +136,38 @@ export function mountPlaid(container,{client,notify,openDialog,closeDialog}) {
     from.value=localDay(monthStart); to.value=localDay(today);
     const rangeButton=button('Preview transactions',async()=>{
       if (!from.value || !to.value || from.value>to.value) throw Error('Choose a start date on or before the end date.');
-      const data=await endpoint('POST','transactions',{start:from.value,end:to.value});
-      if(active && rangeButton.isConnected) review(data);
+      const period={start:from.value,end:to.value};
+      const data=await endpoint('POST','transactions',period);
+      if(active && rangeButton.isConnected) review(data,period.start,period.end);
     },'cx-primary');
     show('Review bank transactions',panel(copy('Choose a period to fetch posted US-dollar transactions from '+config.institution+'.'),
       wrap('plaid-dates',field('From',from),field('Through',to)),actions(rangeButton)));
   }
-  function review(data) {
-    const rows=reviewPlaidRows(data.rows,client.snapshot().entries), perPage=15;
+  function review(data, from, through) {
+    const state = client.snapshot();
+    const rows=reviewPlaidRows(data.rows,state.entries,state), perPage=15;
     let page=0;
     const summary=copy(''),list=wrap('plaid-list'), nav=actions(), amount=element('p','plaid-count');
     const commit=button('Import selected',async()=>{
-      const chosen=rows.filter(r=>r.selected && !r.existing).map(r=>r.entry);
+      const chosen=rows.filter(r=>r.selected && !r.locked).map(r=>r.entry);
       if(!chosen.length)return;
-      const added=await client.importEntries(chosen);
-      if (active && commit.isConnected) {closeDialog();notify?.('Imported '+added+' bank transaction'+(added===1?'':'s')+'.');}
+      const name = 'Plaid · '+config.institution+' · '+from+' to '+through;
+      const added=await client.importEntries(chosen,{name});
+      if (active && commit.isConnected) {
+        closeDialog();
+        const skipped=chosen.length-added;
+        notify?.('Imported '+added+' bank transaction'+(added===1?'':'s')+'.'+
+          (skipped ? ' '+skipped+' skipped because the ledger changed during review.' : ''));
+      }
     },'cx-primary');
-    const checkCount=()=>{const n=rows.filter(r=>r.selected&&!r.existing).length;amount.textContent=n+' selected';commit.disabled=!n;};
+    const checkCount=()=>{const n=rows.filter(r=>r.selected&&!r.locked).length;amount.textContent=n+' selected';commit.disabled=!n;};
     function redraw() {
       list.replaceChildren(); nav.replaceChildren();
       for (const row of rows.slice(page*perPage,(page+1)*perPage)) {
-        const e=row.entry,b=element('input');b.type='checkbox';b.checked=row.selected;b.disabled=row.existing;b.setAttribute('aria-label','Import '+e.label);
+        const e=row.entry,b=element('input');b.type='checkbox';b.checked=row.selected;b.disabled=row.locked;b.setAttribute('aria-label','Import '+e.label);
         b.onchange=()=>{row.selected=b.checked;checkCount();};
-        const note=row.existing?'Already in ledger':row.match?'Possible match · '+row.match:row.entry.transfer?'Possible transfer or card payment':row.entry.reviewCredit?'Review credit · imports as income':'';
+        const note=row.blocked?'Sync conflict':row.removed?'Previously removed':row.existing?'Already in ledger':
+          row.match?'Possible match · '+row.match:row.entry.transfer?'Possible transfer or card payment':row.entry.reviewCredit?'Review credit · imports as income':'';
         const label=element('strong','',e.label);const details=element('span','plaid-detail',shortDate.format(new Date(e.date+'T12:00:00'))+(note?' · '+note:''));
         const description=wrap('plaid-row-label',label,details);
         const value=element('span','plaid-value',(e.kind==='income'?'+':'−')+money.format(e.amountCents/100));
@@ -170,7 +185,11 @@ export function mountPlaid(container,{client,notify,openDialog,closeDialog}) {
     redraw();
     show('Review '+rows.length+' bank transaction'+(rows.length===1?'':'s'),panel(summary,list,nav,actions(amount,commit,button('Close',closeDialog))),{wide:true});
   }
+  const reviewReceipt=button('Review import receipt',()=>openImport({client,openDialog,closeDialog,receiptOnly:true}),'cx-subtle');
+  const receiptActions=actions(reviewReceipt);
+  card.append(receiptActions);
+  const unsubscribe = client.subscribe(state=>{receiptActions.hidden=!state.lastImport;});
   body.append(copy('Checking bank connection…'));
   refresh().catch(err=>{if(active){body.replaceChildren();error(body,err.message);body.append(button('Retry',refresh));}});
-  return ()=>{active=false;};
+  return ()=>{active=false;unsubscribe();};
 }

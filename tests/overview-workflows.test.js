@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { annualMonths } from "../web/annual.js";
+import { annualMonths, annualChart } from "../web/annual.js";
+import { cat, expenseCategoryName } from "../web/ledger-ui.js";
 import { occurrence } from "../web/regulars.js";
 
 test("annual spending covers all twelve months and only the selected year's expenses", () => {
@@ -46,4 +47,24 @@ test("a regular payment uses one ID per month and the last real day of short mon
     occurrence(rent, "2024-02").id,
     occurrence(rent, "2024-03").id,
   );
+});
+
+test("the annual chart makes each month’s spending visible and accessible", () => {
+  const html = annualChart(
+    [{ kind: "expense", date: "2025-05-01", amountCents: 1534 }],
+    2025,
+  );
+  assert.match(html, />\$15\.34<\/small>/);
+  assert.match(html, /May 2025 · \$15\.34 spent/);
+  assert.match(html, /June 2025 · No expenses recorded/);
+});
+
+test("custom category names reuse existing labels and have stable theme-aware swatches", () => {
+  const choices = ["groceries", "coffee", "Art supplies"];
+  assert.equal(expenseCategoryName(" Coffee & tea ", choices), "coffee");
+  assert.equal(expenseCategoryName("ART SUPPLIES", choices), "Art supplies");
+  assert.equal(expenseCategoryName("__proto__", choices), null);
+  assert.equal(expenseCategoryName("Pet supplies", choices), "Pet supplies");
+  assert.equal(cat("Books")[1], cat("books")[1]);
+  assert.notEqual(cat("Books")[1], cat("Art supplies")[1]);
 });

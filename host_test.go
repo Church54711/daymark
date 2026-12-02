@@ -134,6 +134,7 @@ func TestHostPairSyncConflictsAndRevoke(t *testing.T) {
 	phone("POST", "/api/pair/redeem", "", map[string]any{"code": code}, 401)
 	phone("GET", "/api/agent", mobile, nil, 403)
 	phone("GET", "/api/state", desktop, nil, 401)
+	d("PUT", "/api/agent", desktop, map[string]string{"scope": "write"}, 200)
 	agent := d("GET", "/api/agent", desktop, nil, 200)["token"].(string)
 	d("GET", "/api/devices", agent, nil, 403)
 	d("GET", "/api/ai/settings", agent, nil, 403)

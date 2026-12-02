@@ -22,6 +22,7 @@ import (
 type mcpGrant struct {
 	URL   string `json:"url"`
 	Token string `json:"token"`
+	Scope string `json:"scope,omitempty"`
 }
 
 func (g mcpGrant) valid() bool {
@@ -35,49 +36,16 @@ func validAgentOrigin(origin string) bool {
 
 func mcpGrantPath(dir string) string { return filepath.Join(dir, "agent-grant.bin") }
 
-func (s *aiService) agentConfig(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	file := mcpGrantPath(s.dir)
-	switch r.Method {
-	case "PUT", "POST":
-		var grant mcpGrant
-		if !aiBody(w, r, &grant, 4096) {
-			return
-		}
-		if !grant.valid() {
-			aiFail(w, 400, "The agent grant must belong to this PC.")
-			return
-		}
-		if err := aiWritePrivate(file, grant); err != nil {
-			aiFail(w, 500, "Could not protect the agent connection.")
-			return
-		}
-	case "DELETE":
-		if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
-			aiFail(w, 500, "Could not remove the stored agent connection.")
-			return
-		}
-	case "GET":
-	default:
-		aiFail(w, 405, "Use GET, POST or DELETE.")
-		return
-	}
+func agentClientConfig(dir string) (map[string]any, error) {
 	exe, err := os.Executable()
 	if err != nil {
-		aiFail(w, 500, "The Daymark executable location is unavailable.")
-		return
+		return nil, err
 	}
-	dir, err := filepath.Abs(s.dir)
+	profile, err := filepath.Abs(dir)
 	if err != nil {
-		aiFail(w, 500, "The Daymark profile location is unavailable.")
-		return
+		return nil, err
 	}
-	_, err = os.Stat(file)
-	config := map[string]any{"mcpServers": map[string]any{"daymark": map[string]any{
-		"command": exe, "args": []string{"-mcp", "-profile", dir},
-	}}}
-	aiJSON(w, 200, map[string]any{"enabled": err == nil, "config": config})
+	return map[string]any{"mcpServers": map[string]any{"daymark": map[string]any{"command": exe, "args": []string{"-mcp", "-profile", profile}}}}, nil
 }
 
 func runAgentMCP(args []string) error {
@@ -160,6 +128,21 @@ type mcpRPC struct {
 	Params  json.RawMessage `json:"params"`
 }
 
+func (s *mcpServer) availableTools() []mcpField {
+	all := mcpTools()
+	var grant mcpGrant
+	if aiReadPrivate(mcpGrantPath(s.dir), &grant) == nil && grant.valid() && (grant.Scope == "write" || grant.Scope == "") {
+		return all
+	}
+	read := make([]mcpField, 0, 3)
+	for _, tool := range all {
+		if tool["annotations"].(mcpField)["readOnlyHint"] == true {
+			read = append(read, tool)
+		}
+	}
+	return read
+}
+
 func rpcError(code int, msg string) mcpField {
 	return mcpField{"error": mcpField{"code": code, "message": msg}}
 }
@@ -208,7 +191,7 @@ func (s *mcpServer) serve(in io.Reader, out io.Writer) error {
 					break
 				}
 				if r.Method == "tools/list" {
-					reply = mcpField{"result": mcpField{"tools": mcpTools()}}
+					reply = mcpField{"result": mcpField{"tools": s.availableTools()}}
 					break
 				}
 				var p struct {
@@ -276,7 +259,7 @@ func (s *mcpServer) api(method, path string, body []byte) (json.RawMessage, erro
 			Error string `json:"error"`
 		}
 		_ = json.Unmarshal(data, &fault)
-		if resp.StatusCode == 401 || resp.StatusCode == 403 {
+		if resp.StatusCode == 401 || (resp.StatusCode == 403 && fault.Error == "") {
 			fault.Error = "Agent access expired or was revoked. Reconnect in Daymark."
 		}
 		if resp.StatusCode == 409 {

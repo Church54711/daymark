@@ -144,14 +144,9 @@ func TestAIModelDiscoveryIsLocalAndKeyBound(t *testing.T) {
 func TestMCPWireAndLedger(t *testing.T) {
 	f := testHost(t)
 	base := f.desk.URL
+	result := hostCall(t, f.desk.Client(), "PUT", base+"/api/agent", f.h.session, mcpField{"scope": "write"}, 200)
 	grant := hostCall(t, f.desk.Client(), "GET", base+"/api/agent", f.h.session, nil, 200)
 	s := aiService{dir: f.h.dataDir}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api/ai/agent-config", s.agentConfig)
-	setup := httptest.NewServer(mux)
-	defer setup.Close()
-	setupURL := setup.URL + "/api/ai/agent-config"
-	result := hostCall(t, setup.Client(), "POST", setupURL, "", mcpField{"url": grant["url"], "token": grant["token"]}, 200)
 	if result["enabled"] != true {
 		t.Fatal("MCP grant not persisted")
 	}
@@ -243,7 +238,6 @@ func TestMCPWireAndLedger(t *testing.T) {
 	if _, err := m.call("get_plan", nil); err == nil {
 		t.Fatal("revoked client still has access")
 	}
-	hostCall(t, setup.Client(), "DELETE", setupURL, "", nil, 200)
 	if _, err := os.Stat(mcpGrantPath(s.dir)); !os.IsNotExist(err) {
 		t.Fatal("stored grant was not removed")
 	}

@@ -4,27 +4,23 @@
     <!-- Older Android versions cannot persist a splash-screen mode override.
          Wait for the first activity frame, which reads the saved local choice. -->
     <bool name="daymark_defer_preview">true</bool>
-    <style name="DaymarkLight" parent="android:style/Theme.Material.Light.NoActionBar">
+    <style name="DaymarkLightBase" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:windowBackground">@color/daymark_light_page</item>
-        <item name="android:windowSplashScreenBackground">@color/daymark_light_page</item>
         <item name="android:windowDisablePreview">@bool/daymark_defer_preview</item>
         <item name="android:windowLightStatusBar">true</item>
-        <item name="android:windowLightNavigationBar">true</item>
         <item name="android:statusBarColor">@color/daymark_light_page</item>
         <item name="android:navigationBarColor">@color/daymark_light_page</item>
-        <item name="android:forceDarkAllowed">false</item>
         <item name="android:colorAccent">#276853</item>
     </style>
-    <style name="DaymarkDark" parent="android:style/Theme.Material.NoActionBar">
+    <style name="DaymarkDarkBase" parent="android:style/Theme.Material.NoActionBar">
         <item name="android:windowBackground">@color/daymark_dark_page</item>
-        <item name="android:windowSplashScreenBackground">@color/daymark_dark_page</item>
         <item name="android:windowDisablePreview">@bool/daymark_defer_preview</item>
         <item name="android:windowLightStatusBar">false</item>
-        <item name="android:windowLightNavigationBar">false</item>
         <item name="android:statusBarColor">@color/daymark_dark_page</item>
         <item name="android:navigationBarColor">@color/daymark_dark_page</item>
-        <item name="android:forceDarkAllowed">false</item>
         <item name="android:colorAccent">#9BC8AD</item>
     </style>
+    <style name="DaymarkLight" parent="DaymarkLightBase" />
+    <style name="DaymarkDark" parent="DaymarkDarkBase" />
     <style name="DaymarkTheme" parent="DaymarkLight" />
 </resources>

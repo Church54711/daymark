@@ -27,7 +27,9 @@ final class PairedComputer {
     static JSONObject status(JSONObject credentials) throws JSONException {
         JSONObject status = new JSONObject().put("paired", credentials != null);
         if (credentials != null) status.put("url", credentials.getString("url"))
-                .put("fingerprint", credentials.getString("fingerprint"));
+                .put("fingerprint", credentials.getString("fingerprint"))
+                .put("hostId", credentials.optString("hostId", ""))
+                .put("hostLabel", credentials.optString("hostLabel", ""));
         return status;
     }
 
@@ -39,7 +41,7 @@ final class PairedComputer {
         JSONObject saved = vault.get();
         if (reconnect && saved == null) return error(401, "Pair this phone with Windows first.");
         if (saved != null && !pin.equals(saved.getString("fingerprint"))) {
-            return error(409, "This is another computer. Open the pairing screen on your original Windows computer.");
+            return error(409, "The saved fingerprint differs. Windows may have restored the ledger, or this may be a different PC. Open Connections to review this phone's saved ledger before pairing.");
         }
         if (saved != null) {
             HostTransport.Reply verified = deviceInfo(origin, pin, saved.getString("token"));

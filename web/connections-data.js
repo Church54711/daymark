@@ -96,12 +96,51 @@ export function makeBackup(snapshot, createdAt = new Date()) {
 export function readBackup(json) {
   let data;
   try { data = JSON.parse(json); } catch { throw Error('This file does not contain valid JSON.'); }
+  if (data?.format === 'daymark-workspace-recovery') {
+    throw Error('This recovery file preserves the original ledger’s waiting edits and deletions. To bring entries into this ledger, choose Export portable backup in the original phone ledger’s recovery options, then review that backup here.');
+  }
   if (data?.format !== 'daymark-ledger' || data.version !== 1 || !Array.isArray(data.entries)) {
     throw Error('Choose a version 1 Daymark ledger backup (.json).');
   }
   const entries = data.entries.map(cleanEntry);
   if (new Set(entries.map(e=>e.id)).size !== entries.length) throw Error('Two transactions in this backup have the same ID.');
   return {entries, plan:cleanPlan(data.plan)};
+}
+
+// A restore has its own durable receipt. Unrelated writes, an empty queue or
+// a successful refresh say nothing about whether these particular values won.
+export function restoreOutcome(receipt,platform,paired) {
+  if (!receipt) return '';
+  const parts = [];
+  const changes = count => count + (count === 1 ? ' change' : ' changes');
+  if (receipt.total > 0 && receipt.acknowledged === receipt.total) {
+    parts.push('Confirmed on Windows.');
+  } else if (receipt.acknowledged > 0) {
+    parts.push(changes(receipt.acknowledged) + ' confirmed on Windows.');
+  }
+  if (receipt.queued) {
+    const state = platform === 'android' && !paired ? 'saved on this phone for its original ledger' : 'waiting for Windows confirmation';
+    parts.push(changes(receipt.queued) + ' ' + state + '.');
+  }
+  if (receipt.conflicts) parts.push(changes(receipt.conflicts) + ' awaiting a decision in Changes to review.');
+  if (receipt.keptWindows) parts.push('You kept the Windows version for ' + changes(receipt.keptWindows) + '.');
+  if (receipt.changed) parts.push(changes(receipt.changed) + ' superseded by later edits or deletions.');
+  if (receipt.skipped) parts.push(receipt.skipped + (receipt.skipped===1?' record skipped.':' records skipped.'));
+  return parts.join(' ') || 'No changes were requested.';
+}
+
+export function recoveryExport(archive,expectedWorkspace,portable=false) {
+  if (!archive || archive.format!=='daymark-workspace-recovery' || archive.version!==1 ||
+      archive.workspaceId!==expectedWorkspace || !Array.isArray(archive.entries) || !Array.isArray(archive.pendingOperations)) {
+    throw Error('This phone could not read the selected ledger.');
+  }
+  if (portable) return makeBackup(archive);
+  // Native credentials and any unrelated service configuration must stay out
+  // of this file, even if workspace metadata gains new fields in the future.
+  const {format,version,createdAt,workspaceId,hostId,lastSync,hostLabel,url,
+    entries,plan,planVersion,pendingOperations,conflicts,tombstones}=archive;
+  return {format,version,createdAt,workspaceId,hostId,lastSync,hostLabel,url,
+    entries,plan,planVersion,pendingOperations,conflicts,tombstones};
 }
 
 export function previewBackup(backup, snapshot) {
