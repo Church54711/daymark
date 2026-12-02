@@ -1,0 +1,66 @@
+.plaid-body {
+  display: grid;
+  justify-items: start;
+  gap: 0.6rem;
+}
+.plaid-mode,
+.plaid-count,
+.plaid-detail {
+  color: var(--muted, #616e65);
+  font-size: 0.83rem;
+}
+.plaid-mode,
+.plaid-count {
+  margin: 0;
+}
+.plaid-dates {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 1rem;
+}
+.plaid-list {
+  display: grid;
+  border-top: 1px solid var(--line, #d6ded5);
+}
+.plaid-row {
+  display: flex;
+  align-items: center;
+  gap: 0.8rem;
+  min-height: 3.7rem;
+  padding: 0.5rem 0;
+  border-bottom: 1px solid var(--line, #d6ded5);
+  cursor: pointer;
+}
+.plaid-row input {
+  height: 1.1rem;
+  width: 1.1rem;
+  flex: none;
+  accent-color: var(--accent);
+}
+.plaid-row-label {
+  display: grid;
+  gap: 0.15rem;
+  overflow-wrap: anywhere;
+}
+.plaid-row-label strong {
+  font-weight: 650;
+}
+.plaid-value {
+  margin-left: auto;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.plaid-link {
+  color: var(--accent-text);
+}
+.plaid-linkbutton {
+  text-decoration: none;
+}
+@media (max-width: 500px) {
+  .plaid-dates {
+    grid-template-columns: 1fr;
+  }
+  .plaid-row {
+    gap: 0.5rem;
+  }
+}

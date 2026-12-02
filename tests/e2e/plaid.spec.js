@@ -1,0 +1,50 @@
+import {test,expect,ledgerState} from './host.js';
+
+test('optional Plaid review imports checked rows once and preserves imported entries on disconnect', async ({page,host})=>{
+  let connected=false, configured=false, started=false, removed=false;
+  const rows=[
+    {id:'plaid-grocer',date:'2026-01-07',amountCents:1904,kind:'expense',category:'groceries',label:'Corner grocer'},
+    {id:'plaid-payroll',date:'2026-01-07',amountCents:12345,kind:'income',category:'income',label:'Pay deposit'},
+    {id:'plaid-transfer',date:'2026-01-08',amountCents:1933,kind:'expense',category:'other',label:'Card payment',transfer:true},
+    {id:'plaid-cashback',date:'2026-01-09',amountCents:500,kind:'income',category:'income',label:'Credit adjustment',reviewCredit:true},
+    {id:'plaid-match',date:'2026-01-10',amountCents:425,kind:'expense',category:'coffee',label:'Coffee receipt'},
+  ];
+  const summary=()=>({configured,connected,linkPending:started,environment:'sandbox',institution:connected?'Fictional Bank':''});
+  await page.route('**/api/plaid/**',async route=>{
+    const req=route.request(),path=new URL(req.url()).pathname.split('/api/plaid/')[1];let value;
+    if(path==='config' && req.method()==='GET')value=summary();
+    else if(path==='config' && req.method()==='PUT'){configured=true;value=summary();}
+    else if(path==='link/start'){started=true;value={url:'https://secure.plaid.com/hl/example-test'};}
+    else if(path==='link/finish'){connected=true;started=false;value=summary();}
+    else if(path==='transactions'){value={rows,skipped:1};}
+    else if(path==='disconnect'){removed=true;connected=false;value=summary();}
+    else throw Error('Unexpected Plaid request: '+path);
+    await route.fulfill({json:value});
+  });
+  await page.goto(host.url);
+  await expect.poll(()=>page.evaluate(async()=>(await import('/client.js')).client.snapshot().status)).toBe('synced');
+  await page.evaluate(async()=>{
+    const {client}=await import('/client.js');
+    await client.saveEntry({kind:'expense',category:'coffee',label:'Existing espresso',date:'2026-01-10',amountCents:425});
+    await client.sync();
+  });
+  await page.locator('nav').getByText('Connections',{exact:true}).filter({visible:true}).click();
+  const click=label=>page.getByRole('button',{name:label,exact:true}).filter({visible:true}).click();
+  await click('Set up Plaid');await page.getByLabel('Client ID',{exact:true}).fill('fictional-app-id');
+  await page.getByLabel('Secret',{exact:true}).fill('fictional-app-secret');await click('Save credentials');
+  await click('Connect an institution');
+  await expect(page.getByRole('link',{name:'Open Plaid sign-in'})).toHaveAttribute('href','https://secure.plaid.com/hl/example-test');
+  await click('I finished sign-in');await click('Review bank transactions');
+  await page.getByLabel('From',{exact:true}).fill('2026-01-01');await page.getByLabel('Through',{exact:true}).fill('2026-01-31');
+  await click('Preview transactions');
+  for (const name of ['Card payment','Credit adjustment','Coffee receipt'])await expect(page.getByRole('checkbox',{name:'Import '+name})).not.toBeChecked();
+  await expect(page.getByText(/Possible match · Existing espresso/)).toBeVisible();
+  await click('Import selected');
+  await expect.poll(async()=>(await ledgerState(page)).entries.length).toBe(3);
+  await click('Review bank transactions');await click('Preview transactions');
+  await expect(page.getByRole('checkbox',{name:'Import Corner grocer'})).toBeDisabled();
+  await expect(page.getByRole('button',{name:'Import selected'})).toBeDisabled();
+  await click('Close');await click('Disconnect');await click('Disconnect institution');
+  expect(removed).toBe(true);
+  expect((await ledgerState(page)).entries.length).toBe(3);
+});

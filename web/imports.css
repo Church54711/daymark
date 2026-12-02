@@ -1,0 +1,333 @@
+.statement-import {
+  --imp-ink: var(--ink, #243a32);
+  --imp-muted: var(--muted, #5c6e65);
+  --imp-line: var(--line, #d6dfd9);
+  --imp-accent: var(--accent);
+  width: 100%;
+  color: var(--imp-ink);
+}
+.statement-import *,
+.statement-import *::before,
+.statement-import *::after {
+  box-sizing: border-box;
+}
+.statement-import [hidden] {
+  display: none !important;
+}
+.statement-import button,
+.statement-import input,
+.statement-import select {
+  font: inherit;
+}
+.statement-import button {
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.statement-import select,
+.statement-import input:not([type="checkbox"]):not([type="file"]) {
+  width: 100%;
+  min-width: 0;
+  min-height: 42px;
+  border: 1px solid var(--input-line);
+  border-radius: 9px;
+  padding: 0.5rem 0.65rem;
+  background: var(--input-bg);
+  color: var(--imp-ink);
+}
+.statement-import :is(button, select, input, summary):focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
+}
+.statement-import :is(button, input, select):disabled {
+  cursor: default;
+}
+.imp-intro {
+  margin: 0 0 1.1rem;
+}
+.imp-intro h3,
+.imp-drop h3 {
+  margin: 0;
+  font-size: 1.18rem;
+  font-weight: 650;
+  letter-spacing: -0.025em;
+}
+.imp-intro p,
+.imp-drop p {
+  margin: 0.35rem 0 0;
+  color: var(--imp-muted);
+  font-size: 0.88rem;
+  overflow-wrap: anywhere;
+}
+.imp-drop,
+.imp-done {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  gap: 0.45rem;
+  padding: 2.15rem 1rem;
+  text-align: center;
+}
+.imp-drop {
+  border: 1.5px dashed var(--input-line);
+  border-radius: 15px;
+  background: var(--surface-sunken);
+}
+.imp-drop .imp-btn {
+  margin-top: 0.8rem;
+}
+.imp-dragging {
+  background: var(--accent-soft);
+  border-color: var(--imp-accent);
+}
+.imp-file {
+  display: none;
+}
+.imp-file-icon {
+  width: 48px;
+  height: 48px;
+  display: grid;
+  place-items: center;
+  border-radius: 14px;
+  background: var(--accent-soft);
+  color: var(--accent-soft-ink);
+  margin-bottom: 0.35rem;
+}
+.imp-file-icon svg {
+  height: 25px;
+  width: 25px;
+}
+.imp-btn {
+  min-height: 40px;
+  padding: 0.55rem 0.88rem;
+  background: var(--panel);
+  border: 1px solid var(--input-line);
+  border-radius: 9px;
+  color: var(--imp-ink);
+  font-size: 0.88rem !important;
+  font-weight: 600 !important;
+  line-height: 1.3;
+}
+.imp-btn:hover:enabled,
+.imp-edit:hover {
+  background: var(--surface-hover);
+}
+.imp-btn.imp-primary {
+  background: var(--imp-accent);
+  color: var(--on-accent);
+  border-color: var(--imp-accent);
+}
+.imp-btn.imp-primary:hover:enabled {
+  background: var(--accent-hover);
+}
+.imp-btn:disabled {
+  opacity: 0.54;
+}
+.imp-grid,
+.imp-editor {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.8rem 1rem;
+}
+.imp-field {
+  min-width: 0;
+  display: grid;
+  align-content: start;
+  gap: 0.27rem;
+}
+.imp-field > span {
+  font-size: 0.78rem;
+  font-weight: 650;
+}
+.imp-sample,
+.imp-note,
+.imp-live:not(:empty) {
+  padding: 0.7rem 0.85rem;
+  border-radius: 9px;
+  font-size: 0.84rem;
+  line-height: 1.48;
+  overflow-wrap: anywhere;
+}
+.imp-note,
+.imp-sample {
+  background: var(--accent-soft);
+  color: var(--accent-soft-ink);
+  margin: 0.8rem 0;
+}
+.imp-sample {
+  display: grid;
+  gap: 0.18rem;
+}
+.imp-sample strong {
+  font-size: 0.75rem;
+}
+.imp-warning,
+.imp-live:not(:empty) {
+  background: var(--warning-bg);
+  color: var(--warning-text);
+  margin: 0.65rem 0;
+}
+.imp-live:empty {
+  display: none;
+}
+.imp-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  margin-top: 1rem;
+  padding-top: 0.9rem;
+  border-top: 1px solid var(--imp-line);
+}
+.imp-summary,
+.imp-pager {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.imp-summary {
+  margin: 0.7rem 0;
+  font-size: 0.8rem;
+}
+.imp-check-label {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.statement-import input[type="checkbox"] {
+  width: 17px;
+  height: 17px;
+  accent-color: var(--imp-accent);
+  margin: 0;
+  cursor: pointer;
+}
+.imp-totals,
+.imp-pager span {
+  font-variant-numeric: tabular-nums;
+  color: var(--imp-muted);
+  font-size: 0.79rem;
+}
+.imp-list {
+  border-block: 1px solid var(--imp-line);
+}
+.imp-row + .imp-row {
+  border-top: 1px solid var(--imp-line);
+}
+.imp-row-main {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) auto 36px;
+  gap: 0.65rem;
+  align-items: center;
+  padding: 0.55rem 0;
+}
+.imp-row-copy {
+  display: grid;
+  gap: 0.15rem;
+  min-width: 0;
+  cursor: pointer;
+}
+.imp-row-copy strong {
+  font-size: 0.87rem;
+  overflow-wrap: anywhere;
+  line-height: 1.3;
+}
+.imp-row-copy span {
+  color: var(--imp-muted);
+  font-size: 0.73rem;
+}
+.imp-amount {
+  font-size: 0.85rem;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.imp-amount.imp-positive {
+  color: var(--positive-text);
+}
+.imp-skipped .imp-row-copy strong,
+.imp-skipped .imp-amount {
+  color: var(--imp-muted);
+}
+.imp-edit {
+  display: grid;
+  place-items: center;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  min-height: 36px;
+  width: 36px;
+  color: var(--imp-muted);
+}
+.imp-edit svg {
+  width: 16px;
+  height: 16px;
+}
+.imp-editor {
+  padding: 0.75rem;
+  background: var(--surface-sunken);
+  border-radius: 10px;
+  margin-bottom: 0.65rem;
+}
+.imp-editor .imp-btn {
+  align-self: end;
+}
+.imp-editor-message {
+  grid-column: 1/-1;
+  color: var(--danger-text);
+  font-size: 0.8rem;
+}
+.imp-editor-message:empty {
+  display: none;
+}
+.imp-rejected {
+  margin: 0.75rem 0;
+  font-size: 0.81rem;
+  color: var(--imp-muted);
+  overflow-wrap: anywhere;
+}
+.imp-rejected summary {
+  cursor: pointer;
+  font-weight: 650;
+  padding: 0.35rem 0;
+}
+.imp-rejected li {
+  margin: 0.3rem 0;
+}
+.imp-pager {
+  margin: 0.6rem 0;
+}
+.imp-done .imp-intro {
+  margin-bottom: 0.55rem;
+}
+@media (max-width: 520px) {
+  .imp-drop {
+    padding: 1.5rem 0.65rem;
+  }
+  .imp-grid,
+  .imp-editor {
+    gap: 0.65rem;
+  }
+  .imp-field > span {
+    font-size: 0.74rem;
+  }
+  .imp-row-main {
+    grid-template-columns: 17px minmax(0, 1fr) auto 32px;
+    gap: 0.4rem;
+  }
+  .imp-edit {
+    width: 32px;
+  }
+  .imp-summary {
+    gap: 0.5rem;
+  }
+  .imp-actions .imp-btn {
+    flex: 1;
+  }
+  .imp-actions {
+    align-items: stretch;
+  }
+}

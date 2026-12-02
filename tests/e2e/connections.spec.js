@@ -1,0 +1,47 @@
+import { test, expect, ledgerState, capture } from './host.js';
+import { readFile } from 'node:fs/promises';
+
+test('agent access is opt-in, inspectable and revocable; backups restore new rows only', async ({page, host})=>{
+  await page.goto(host.url);
+  await expect.poll(()=>page.evaluate(async()=>(await import('/client.js')).client.snapshot().status)).toBe('synced');
+  await page.getByRole('navigation',{name:'Main navigation'}).getByRole('link',{name:'Connections'}).click();
+  const btn = name=>page.getByRole('button',{name,exact:true}).filter({visible:true});
+  await expect(btn('Set up agent access')).toBeVisible();
+  await expect(page.locator('.cx-plaid-slot')).toContainText('Plaid');
+  await capture(page,'desktop-connections');
+  await btn('Set up agent access').click();
+  await expect(page.getByRole('dialog')).toContainText('read, edit, and delete');
+  await btn('Enable agent access').click();
+  const config = JSON.parse(await page.getByLabel('MCP server configuration').inputValue());
+  expect(config.mcpServers.daymark.args).toContain('-mcp');
+  await page.getByText('Direct API access',{exact:true}).click();
+  await btn('Reveal API token').click();
+  const tokenField = page.getByLabel('Bearer token',{exact:true});
+  await expect(tokenField).toBeVisible();
+  const verifyGrant = () => tokenField.evaluate(async field=>{
+    const response=await fetch('/api/state',{headers:{Authorization:'Bearer '+field.value}});
+    return response.status;
+  });
+  expect(await verifyGrant()).toBe(200);
+  const stored = await tokenField.inputValue();
+  await btn('Close dialog').click();
+  await btn('Revoke access').click();
+  await page.getByRole('dialog').getByRole('button',{name:'Revoke access',exact:true}).click();
+  await expect(page.getByRole('dialog')).toBeHidden();
+  expect(await page.evaluate(async token=>(await fetch('/api/state',{headers:{Authorization:'Bearer '+token}})).status,stored)).toBe(401);
+
+  const downloaded = page.waitForEvent('download');
+  await btn('Export backup').click();
+  const download = await downloaded;
+  const backup = JSON.parse(await readFile(await download.path(),'utf8'));
+  expect(backup.format).toBe('daymark-ledger');
+  backup.entries = [{id:'cx-backup-test',kind:'expense',label:'Weekend tea',category:'coffee',amountCents:250,date:'2025-06-12'}];
+  const file = {name:'daymark-test.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(backup))};
+  await page.locator('input[type=file].cx-file').setInputFiles(file);
+  await expect(page.getByRole('dialog')).toContainText('1 new transaction to add');
+  await page.getByRole('dialog').getByRole('button',{name:'Restore backup',exact:true}).click();
+  await expect.poll(async()=>(await ledgerState(page)).entries.map(e=>e.id)).toEqual(['cx-backup-test']);
+  await page.locator('input[type=file].cx-file').setInputFiles(file);
+  await expect(page.getByRole('dialog')).toContainText('1 existing transaction will be skipped');
+  await expect(page.getByRole('dialog').getByRole('button',{name:'Restore backup',exact:true})).toBeDisabled();
+});

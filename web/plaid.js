@@ -1,0 +1,176 @@
+const money = new Intl.NumberFormat('en-US', {style:'currency',currency:'USD'});
+const shortDate = new Intl.DateTimeFormat('en-US', {month:'short', day:'numeric', year:'numeric'});
+const element = (name, cls, text) => {
+  const node = document.createElement(name);
+  if (cls) node.className = cls;
+  if (text !== undefined) node.textContent = text;
+  return node;
+};
+const copy = text => element('p','cx-description',text);
+const wrap = (cls, ...children) => { const node = element('div',cls); node.append(...children); return node; };
+const field = (title,input) => { const node=element('label','cx-field'); node.append(title,input); return node; };
+const input = type => { const node=element('input','cx-input'); node.type=type; node.autocomplete='off'; return node; };
+const localDay = date => [date.getFullYear(),String(date.getMonth()+1).padStart(2,'0'),String(date.getDate()).padStart(2,'0')].join('-');
+const signature = e => [e.date,e.kind,e.amountCents].join('|');
+export function reviewPlaidRows(rows, entries) {
+  const byId = new Set(entries.map(e=>e.id)), byValue = new Map();
+  for (const entry of entries) {
+    const key = signature(entry);
+    if (!byValue.has(key)) byValue.set(key,entry.label);
+  }
+  return rows.map(entry=>{
+    const existing = byId.has(entry.id), match = byValue.get(signature(entry));
+    return { entry, existing, match, selected: !existing && !entry.transfer && !entry.reviewCredit && !match };
+  });
+}
+
+export function mountPlaid(container,{client,notify,openDialog,closeDialog}) {
+  let active = true, config;
+  const endpoint = (method,path,body) => client.request(method,'/api/plaid/'+path,body);
+  const card = element('section','cx-card plaid-card');
+  const title = element('h2','','Bank connection');
+  const badge = element('span','cx-icon','');
+  badge.setAttribute('aria-hidden','true');
+  badge.innerHTML='<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m3 9 9-5 9 5M4 10h16M6 12v6m6-6v6m6-6v6M3 20h18"/></svg>';
+  const body = wrap('plaid-body');
+  card.append(wrap('cx-section-head',badge,title),body); container.append(card);
+  const panel = (...items) => wrap('cx-panel',...items);
+  const actions = (...items) => wrap('cx-actions',...items);
+  function error(target,message) {
+    let out = target.querySelector(':scope > .plaid-error');
+    if (!out) { out=element('p','cx-error plaid-error'); out.setAttribute('role','alert'); target.append(out); }
+    out.textContent=message;
+  }
+  function button(label,action,cls='') {
+    const b=element('button','cx-btn '+cls,label); b.type='button';
+    b.onclick=async()=>{
+      const container=b.closest('.cx-panel, .plaid-body') || b.parentElement;
+      container.querySelector(':scope > .plaid-error')?.remove();
+      b.disabled=true; b.setAttribute('aria-busy','true');
+      try { await action(); }
+      catch(err){ if(active && container.isConnected) error(container,err.message || 'Please try again.'); }
+      finally{b.disabled=false;b.removeAttribute('aria-busy');}
+    };
+    return b;
+  }
+  function show(title,dialog,options) { if (active) openDialog(title,dialog,options); }
+  async function refresh() {
+    const next=await endpoint('GET','config');
+    if (!active) return;
+    config=next; paint();
+  }
+  function paint() {
+    body.replaceChildren();
+    if (!config.configured) {
+      body.append(copy('Optionally connect a US institution with Plaid to review and import posted transactions.'),
+        actions(button('Set up Plaid',settings)));
+      return;
+    }
+    const mode=config.environment==='sandbox'?'Sandbox · Test accounts':'Production · Real accounts';
+    const status=element('p','plaid-mode',mode);
+    if(config.connected){
+      body.append(copy('Connected to '+config.institution+'. Choose the dates and transactions you want to import.'),status,
+        actions(button('Review bank transactions',dateRange,'cx-primary'),button('App credentials',settings),button('Disconnect',disconnect,'cx-danger-link')));
+    }else if(config.linkPending){
+      body.append(copy('Return here after finishing the bank sign-in with Plaid.'),status,
+        actions(button('Check connection',finish,'cx-primary'),button('Open sign-in',begin),button('Cancel sign-in',cancelLink,'cx-subtle')));
+    }else{
+      body.append(copy('Use Plaid’s secure sign-in to choose the accounts to share.'),status,
+        actions(button('Connect an institution',begin,'cx-primary'),button('App credentials',settings)));
+    }
+  }
+  function settings() {
+    const mode=element('select','cx-input');
+    for (const [val,name] of [['sandbox','Sandbox · test accounts'],['production','Production · real institutions']]){const opt=element('option','',name);opt.value=val;mode.append(opt);}
+    mode.value=config.environment; mode.disabled=config.connected || config.linkPending;
+    const id=input('password'), secret=input('password'); id.autocomplete=secret.autocomplete='new-password';
+    const msg=copy('Enter the app credentials from your Plaid developer dashboard. Windows protects them for this account. Production requires Plaid approval for Transactions.');
+    const save=button('Save credentials',async()=>{
+      if (!id.value.trim() || !secret.value.trim()) throw Error('Enter both Plaid app credentials.');
+      await endpoint('PUT','config',{environment:mode.value,clientID:id.value.trim(),secret:secret.value.trim()});
+      id.value=secret.value=''; if (!active || !save.isConnected) return;
+      await refresh(); if (active && save.isConnected) { closeDialog(); notify?.('Plaid settings saved.'); }
+    },'cx-primary');
+    const remove=button('Remove saved credentials',async()=>{
+      await endpoint('DELETE','config'); await refresh(); if (active && remove.isConnected) closeDialog();
+    },'cx-danger-link');
+    const dashboard=element('a','plaid-link','Open Plaid developer dashboard');
+    dashboard.href='https://dashboard.plaid.com/';dashboard.rel='noopener noreferrer';dashboard.target='_blank';
+    const buttons=actions(save); if (config.configured && !config.connected && !config.linkPending) buttons.append(remove);
+    show('Plaid app credentials',panel(msg,field('Environment',mode),field('Client ID',id),field('Secret',secret),dashboard,buttons));
+  }
+  async function begin() {
+    const result=await endpoint('POST','link/start',{});
+    const url=new URL(result.url);
+    if(url.origin!=='https://secure.plaid.com'||!url.pathname.startsWith('/hl/'))throw Error('Plaid returned an invalid sign-in address.');
+    await refresh(); if(!active) return;
+    const link=element('a','cx-btn cx-primary plaid-linkbutton','Open Plaid sign-in ↗');
+    link.href=url.href;link.target='_blank';link.rel='noopener noreferrer';
+    show('Connect your institution',panel(copy('Sign in on Plaid’s secure site, choose your accounts, then return here to finish.'),
+      actions(link,button('I finished sign-in',finish))));
+  }
+  async function finish() {
+    await endpoint('POST','link/finish',{}); await refresh(); if (!active) return;
+    closeDialog(); notify?.('Institution connected.');
+  }
+  function cancelLink() {
+    show('Cancel this sign-in?',panel(copy('The current sign-in will be discarded. You can start a new session when you’re ready.'),
+      actions(button('Keep sign-in',closeDialog),button('Cancel sign-in',async()=>{
+        await endpoint('POST','link/cancel',{});await refresh();if(active)closeDialog();
+      },'cx-danger'))));
+  }
+  function disconnect() {
+    show('Disconnect '+config.institution+'?',panel(copy('Daymark will revoke this connection with Plaid. Transactions already imported stay in your ledger.'),
+      actions(button('Keep connected',closeDialog),button('Disconnect institution',async()=>{
+        await endpoint('POST','disconnect',{});await refresh();if(active){closeDialog();notify?.('Bank connection removed.');}
+      },'cx-danger'))));
+  }
+  function dateRange() {
+    const from=input('date'), to=input('date'), today=new Date(), monthStart=new Date(today.getFullYear(),today.getMonth(),1);
+    from.value=localDay(monthStart); to.value=localDay(today);
+    const rangeButton=button('Preview transactions',async()=>{
+      if (!from.value || !to.value || from.value>to.value) throw Error('Choose a start date on or before the end date.');
+      const data=await endpoint('POST','transactions',{start:from.value,end:to.value});
+      if(active && rangeButton.isConnected) review(data);
+    },'cx-primary');
+    show('Review bank transactions',panel(copy('Choose a period to fetch posted US-dollar transactions from '+config.institution+'.'),
+      wrap('plaid-dates',field('From',from),field('Through',to)),actions(rangeButton)));
+  }
+  function review(data) {
+    const rows=reviewPlaidRows(data.rows,client.snapshot().entries), perPage=15;
+    let page=0;
+    const summary=copy(''),list=wrap('plaid-list'), nav=actions(), amount=element('p','plaid-count');
+    const commit=button('Import selected',async()=>{
+      const chosen=rows.filter(r=>r.selected && !r.existing).map(r=>r.entry);
+      if(!chosen.length)return;
+      const added=await client.importEntries(chosen);
+      if (active && commit.isConnected) {closeDialog();notify?.('Imported '+added+' bank transaction'+(added===1?'':'s')+'.');}
+    },'cx-primary');
+    const checkCount=()=>{const n=rows.filter(r=>r.selected&&!r.existing).length;amount.textContent=n+' selected';commit.disabled=!n;};
+    function redraw() {
+      list.replaceChildren(); nav.replaceChildren();
+      for (const row of rows.slice(page*perPage,(page+1)*perPage)) {
+        const e=row.entry,b=element('input');b.type='checkbox';b.checked=row.selected;b.disabled=row.existing;b.setAttribute('aria-label','Import '+e.label);
+        b.onchange=()=>{row.selected=b.checked;checkCount();};
+        const note=row.existing?'Already in ledger':row.match?'Possible match · '+row.match:row.entry.transfer?'Possible transfer or card payment':row.entry.reviewCredit?'Review credit · imports as income':'';
+        const label=element('strong','',e.label);const details=element('span','plaid-detail',shortDate.format(new Date(e.date+'T12:00:00'))+(note?' · '+note:''));
+        const description=wrap('plaid-row-label',label,details);
+        const value=element('span','plaid-value',(e.kind==='income'?'+':'−')+money.format(e.amountCents/100));
+        const rowLabel=element('label','plaid-row');rowLabel.append(b,description,value);list.append(rowLabel);
+      }
+      if(rows.length>perPage){
+        if(page)nav.append(button('Previous',()=>{page--;redraw();}));
+        nav.append(element('span','plaid-count','Page '+(page+1)+' of '+Math.ceil(rows.length/perPage)));
+        if((page+1)*perPage<rows.length)nav.append(button('Next',()=>{page++;redraw();}));
+      }
+      checkCount();
+    }
+    summary.textContent=rows.length ? 'Choose the entries to add. Possible matches, transfers, and unclassified credits start unchecked.' : 'No posted US-dollar transactions were available in this period.';
+    if(data.skipped)summary.textContent+=' '+data.skipped+' pending, unsupported, or incomplete '+(data.skipped===1?'entry was':'entries were')+' omitted.';
+    redraw();
+    show('Review '+rows.length+' bank transaction'+(rows.length===1?'':'s'),panel(summary,list,nav,actions(amount,commit,button('Close',closeDialog))),{wide:true});
+  }
+  body.append(copy('Checking bank connection…'));
+  refresh().catch(err=>{if(active){body.replaceChildren();error(body,err.message);body.append(button('Retry',refresh));}});
+  return ()=>{active=false;};
+}

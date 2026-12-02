@@ -1,0 +1,27 @@
+plugins {
+    id 'com.android.application'
+}
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+}
+
+android {
+    namespace 'app.daymark.budget'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'app.daymark.budget'
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName '1.0'
+    }
+
+    // Both devices ship the same application. Assets open entirely offline.
+    sourceSets.main.assets.srcDirs = [rootProject.file('../web')]
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

@@ -1,0 +1,14 @@
+node_modules/
+artifacts/
+test-results/
+playwright-report/
+dist/
+*.exe
+*.apk
+*.jks
+*.keystore
+android/.gradle/
+android/local.properties
+**/build/
+.DS_Store
+
