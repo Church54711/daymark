@@ -4,6 +4,7 @@
         android:label="Daymark"
         android:icon="@drawable/daymark"
         android:theme="@style/DaymarkTheme"
+        android:enableOnBackInvokedCallback="true"
         android:allowBackup="false"
         android:usesCleartextTraffic="false">
         <activity

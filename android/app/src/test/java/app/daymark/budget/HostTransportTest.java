@@ -6,15 +6,19 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.InetAddress;
+import java.net.Proxy;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLSocket;
@@ -27,16 +31,51 @@ public class HostTransportTest {
 
     @Test public void pairingAddressesAcceptOnlyHttpsOrigins() {
         assertEquals("https://10.0.2.2:47832", HostTransport.checkedOrigin(" https://10.0.2.2:47832/ "));
+        for (String ip : List.of("192.168.1.1", "172.16.0.1", "172.31.255.254", "100.64.0.1", "100.127.255.254")) {
+            assertEquals("https://" + ip, HostTransport.checkedOrigin("https://" + ip));
+        }
         for (String invalid : new String[]{"http://localhost:47832", "https://user@host",
-                "https://host/path", "https://host?q=x", "https://host#fragment", "https://host:70000"}) {
+                "https://8.8.8.8", "https://192.168.1.1.nip.io", "https://daymark.local", "https://127.0.0.1",
+                "https://192.168.1.1/path", "https://192.168.1.1?q=x", "https://192.168.1.1#fragment",
+                "https://3232235777","https://192.168.1","https://0300.0250.1.1","https://0xc0.0xa8.1.1",
+                "https://172.15.255.255","https://172.32.0.1","https://100.128.0.1","https://100.63.255.255",
+                "https://[::ffff:192.168.1.1]","https://192.168.1.01","https://192.168.256.1",
+                "https://guest@192.168.1.1","https://192.168.1.1:","https://192.168.1.1:0","https://192.168.1.1:70000"}) {
             assertThrows(IllegalArgumentException.class, () -> HostTransport.checkedOrigin(invalid));
         }
         assertThrows(IllegalArgumentException.class, () -> HostTransport.checkedFingerprint("aa:bb"));
     }
 
+    @Test public void recoveryUsesOnlyTrustedLocalNameAndPrivateNumericResults() throws Exception {
+        String original = "https://10.0.0.8:47832";
+        List<String> cached = List.of("10.0.0.8", "172.20.1.12", "169.254.1.1", "255.255.255.255", "1.1.1.1");
+        AtomicReference<String> queried = new AtomicReference<>();
+        InetAddress[] answers = { InetAddress.getByName("::1"), InetAddress.getByName("192.168.1.44") };
+        assertEquals(List.of("https://192.168.1.44:47832","https://172.20.1.12:47832"),
+                RecoveryAddresses.candidates(original, "Tina-PC.local", cached, name -> { queried.set(name); return answers; }));
+        assertEquals("tina-pc.local.", queried.get());
+        InetAddress[] mixed = {answers[1], InetAddress.getByName("8.8.8.8")};
+        assertEquals(List.of("https://172.20.1.12:47832"),
+                RecoveryAddresses.candidates(original, "tina-pc.local", cached, name -> mixed));
+        for (String invalid : List.of("untrusted.example", "sub.name.local", "a..local", "-bad.local","localhost","")) {
+            assertEquals(List.of("https://172.20.1.12:47832"),
+                    RecoveryAddresses.candidates(original, invalid, cached, name -> { throw new AssertionError("unexpected DNS"); }));
+        }
+        assertEquals(List.of("https://172.20.1.12:47832"),
+                RecoveryAddresses.candidates(original, "laptop.local", cached, name -> { throw new IOException("mDNS offline"); }));
+    }
+
+    private static HostTransport.Reply loopback(String origin, String path, String fingerprint) throws Exception {
+        var connection = (HttpsURLConnection) URI.create(origin + path).toURL().openConnection(Proxy.NO_PROXY);
+        return HostTransport.exchange(connection, fingerprint, "synthetic-token", "GET", "", 1500, 2500);
+    }
+
     @Test public void mobilePermissionsAllowOnlyLedgerOperations() {
         assertTrue(HostTransport.isLedgerRequest("PUT", "/api/entries/txn_10-22"));
         assertTrue(HostTransport.isLedgerRequest("POST", "/api/import"));
+        assertTrue(HostTransport.isLedgerRequest("PUT", "/api/restore/entry-1"));
+        assertFalse(HostTransport.isLedgerRequest("DELETE", "/api/restore/entry-1"));
+        assertFalse(HostTransport.isLedgerRequest("PUT", "/api/restore/../agent"));
         assertFalse(HostTransport.isLedgerRequest("PUT", "/api/import"));
         assertFalse(HostTransport.isLedgerRequest("POST", "/api/import/../agent"));
         assertTrue(HostTransport.isLedgerRequest("GET", "/api/state"));
@@ -91,14 +130,14 @@ public class HostTransportTest {
             service.setDaemon(true);
             service.start();
             String origin = "https://127.0.0.1:" + server.getLocalPort();
-            assertThrows(IOException.class, () -> HostTransport.send(origin, "a".repeat(64),
-                    "synthetic-token", "GET", "/api/state", ""));
+            assertThrows(IllegalArgumentException.class, () -> HostTransport.checkedOrigin(origin));
+            assertThrows(IOException.class, () -> loopback(origin, "/api/state", "a".repeat(64)));
             assertEquals(0, hits.get());
-            var ok = HostTransport.send(origin, fingerprint, "synthetic-token", "GET", "/api/state", "");
+            var ok = loopback(origin, "/api/state", fingerprint);
             assertEquals(200, ok.status);
             assertEquals("{\"entries\":[]}", ok.json);
             assertEquals("Bearer synthetic-token", authorization.get());
-            assertEquals(502, HostTransport.send(origin, fingerprint, "synthetic-token", "GET", "/redirect", "").status);
+            assertEquals(502, loopback(origin, "/redirect", fingerprint).status);
             assertEquals(1, hits.get());
         }
     }

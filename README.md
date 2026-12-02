@@ -5,9 +5,10 @@ Daymark is a private USD spending journal for Tina. The Windows app and Android 
 ## Get started
 
 1. Open `dist/Daymark.exe` on Windows 10 or 11. Keep it at a stable location. The app uses Edge for its window, with a dedicated local profile, and offers a notification-area menu.
-2. Choose **Add entry** to record a purchase or income. **Import statement** reads CSV, TSV, OFX, QFX, and text-based PDF files locally. Preview dates, amounts and categories before saving. CSV or OFX works best for scanned PDFs and statements with running balances.
-3. Switch **Month** to **Year** for annual totals. Select a slice or category in the spending ring to see where the money went.
+2. Choose **Add entry** to record a purchase or income. **Import statement** reads CSV, TSV, OFX, QFX, and text-based PDF files locally. Preview dates, amounts and categories before saving. Possible duplicates and transfers require individual selection. The import screen can undo the latest import while preserving entries you edited afterward. CSV or OFX works best for scanned PDFs and statements with running balances.
+3. Switch **Month** to **Year** for annual totals. The annual chart compares all twelve months. Select a month to inspect it. Select a category in the spending ring to see its merchants and transactions. **Without housing** makes smaller categories easier to compare.
 4. In **Planner**, enter a dated savings balance, monthly take-home income and typical expenses. A weekly or monthly cutback shows the effect on December 31. **Retirement** models monthly deposits and compound growth at the rate you enter. A 401(k) can include a monthly employer contribution. The projections omit taxes, fees, statutory limits and inflation.
+5. Use **Planner → Monthly budgets** to set monthly limits for categories such as coffee or groceries. **Activity → Monthly regulars** remembers recurring payments and lets you record each one when it happens. You can name your own categories.
 
 ## Sync a phone at home
 
@@ -15,7 +16,7 @@ Install `dist/Daymark-Android.apk` on Android 8 or later with a current Android 
 
 Connect the PC and phone to the same trusted home network. In Windows, open **Connections → Enable phone sync → Enable and pair**. Scan the QR with the phone’s camera or copy its pairing link into **Connections** on Android. Confirm on the phone. The code is single-use and expires in ten minutes. The phone verifies the PC’s certificate fingerprint before sending its device credential.
 
-Keep the PC awake and Daymark running for sync. If the Windows firewall asks, allow Daymark on the **Private** profile. The default device port is TCP 47832. Leave router port forwarding off. Each device saves edits locally and exchanges them when the apps can reach each other. Conflicting changes appear in **Connections** for review. From the PC you can revoke an individual phone, turn off phone sync, or stop the host. If the PC’s network address changes, turn phone sync off and back on, create a new pairing link on Windows and reconnect the phone.
+Keep the PC awake and Daymark running for sync. If the Windows firewall asks, allow Daymark on the **Private** profile. The default device port is TCP 47832. Leave router port forwarding off. Each device saves edits locally and exchanges them when the apps can reach each other. Conflicting changes appear in **Connections** for review. From the PC you can revoke an individual phone, turn off phone sync, or stop the host. When the PC’s local address changes, Daymark updates its listeners and the phone tries its saved home-network addresses and local computer name. If it still cannot reach Windows, create a fresh pairing link on the PC and use it on the phone to update the address. The original certificate identifies the PC and queued edits survive the change. If your computer has several network adapters, select the home Wi-Fi or Ethernet address in the pairing dialog.
 
 ## Appearance
 
@@ -31,7 +32,7 @@ Open **Appearance** in the top bar to choose system, light or dark mode, a color
 
 The Windows data directory defaults to `%LOCALAPPDATA%\TinaBudget`. Windows protects the host ledger, sync identity and saved service credentials with the current user's DPAPI keys. The desktop window and Android app also maintain local IndexedDB caches for offline work. Android stores its pairing credential with Android Keystore protection. Financial entries remain accessible to the person using the unlocked device.
 
-Use **Connections → Backup & restore** to export a portable JSON file. It contains financial records in plain text. Restore previews what will be added and preserves existing edits. Device credentials and service keys stay out of backups.
+Use **Connections → Backup & restore** to export a portable JSON file. It contains financial records in plain text. Restore previews what will be added and preserves existing edits. You can bring back previously deleted entries. The restore result shows whether changes have reached Windows. Device credentials and service keys stay out of backups. A monthly backup reminder can be snoozed. You can also export transactions as CSV for a spreadsheet. Windows retains the previous encrypted ledger save and offers recovery if the main file becomes unreadable. Keep a portable backup somewhere private for recovery after a PC or Windows profile loss.
 
 ## Build and check
 

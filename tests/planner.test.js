@@ -60,3 +60,21 @@ test("Roth IRA excludes employer match and supports zero or negative assumed ret
   assert.ok(retirementEstimate({ ...plan, annualRate: -8 }).growthCents < 0);
   assert.equal(retirementEstimate({ ...plan, annualRate: 6 }).points.length, 3);
 });
+
+test("monthly budgets only count expense entries in the selected month and preserve custom categories", async () => {
+  const { monthlyBudgetProgress } = await import("../web/planner.js");
+  const plan = { monthlyLimits:{ coffee:1500, "Art supplies":5000, dining:10000 } };
+  const rows = [
+    { date:"2026-11-30",category:"coffee",kind:"expense",amountCents:9900 },
+    { date:"2026-12-01",category:"coffee",kind:"expense",amountCents:1500 },
+    { date:"2026-12-31",category:"coffee",kind:"expense",amountCents:375 },
+    { date:"2026-12-15",category:"Art supplies",kind:"income",amountCents:900 },
+    { date:"2026-12-05",category:"Art supplies",kind:"expense",amountCents:2500 },
+    { date:"2027-01-01",category:"Art supplies",kind:"expense",amountCents:5000 }
+  ];
+  const result = monthlyBudgetProgress(plan,rows,"2026-12");
+  assert.deepEqual(result.map(r=>[r.category,r.spentCents,r.remainingCents,r.percent]),[
+    ["coffee",1875,-375,125],["Art supplies",2500,2500,50],["dining",0,10000,0]
+  ]);
+  assert.deepEqual(monthlyBudgetProgress({},rows,"2026-12"),[]);
+});

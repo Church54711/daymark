@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {parseMoney,parseDate,parseCSV,mapTable,parseOFX,prepareImport,pdfTable,readDelimited,decodeStatement,mappingError,suggestCategory} from '../web/statement-parser.js';
+import {bulkSelectable,categoryHistory,copyMapping,layoutSignature,parseMoney,parseDate,parseCSV,mapTable,parseOFX,prepareImport,pdfTable,readDelimited,decodeStatement,mappingError,suggestCategory} from '../web/statement-parser.js';
+import {receiptStatus} from '../web/imports.js';
 
 test('CSV preamble, delimiter detection, multiline quoting, and exact money cents',()=>{
   const table = parseCSV('\uFEFFChecking 1234\r\nDate;Description;Amount\r\n12/01/2026;"A, ""tea""\r\nshop";"($1,014.09)"\r\n');
@@ -92,4 +93,50 @@ test('headerless exports keep their first transaction and ambiguous amount colum
   const multi=parseCSV('12/1/26,Shop,-3.50,1200.00');
   assert.equal(multi.mapping.amount,-1);
   assert.equal(mapTable(multi,{...multi.mapping,amount:2}).records[0].amountCents,350);
+});
+
+test('bulk selection cannot opt in a duplicate, transfer, or exact match',()=>{
+  const rows = [{selected:false},{possible:true,selected:false},{transfer:true,selected:false},{already:true,selected:false}];
+  for (const row of rows.filter(bulkSelectable)) row.selected=true;
+  assert.deepEqual(rows.map(r=>r.selected),[true,false,false,false]);
+  rows[1].selected=true; // An explicit row-level choice survives toggle-all.
+  for (const row of rows.filter(bulkSelectable)) row.selected=false;
+  assert.deepEqual(rows.map(r=>r.selected),[false,true,false,false]);
+});
+
+test('layout remembers only header shape and allowed mapping fields',async()=>{
+  const a=parseCSV('Date,Description,Amount\n12/1/26,Tea,-4.00');
+  const b=parseCSV(' DATE ,DESCRIPTION,amount\n12/2/26,Another shop,-1.00');
+  assert.match(await layoutSignature(a),/^[a-f0-9]{64}$/);
+  assert.equal(await layoutSignature(a),await layoutSignature(b));
+  assert.notEqual(await layoutSignature(a),await layoutSignature({...a,headers:a.headers.toReversed()}));
+  assert.equal(await layoutSignature(parseCSV('12/1/26,Private shop,-4.00')),null);
+  const mapping=copyMapping({...a.mapping,positive:'expense',extra:'Private shop'},3);
+  assert.equal(mapping.positive,'expense');
+  assert.ok(!Object.hasOwn(mapping,'extra'));
+  assert.equal(copyMapping({...mapping,amount:5},3),null);
+  assert.equal(copyMapping({...mapping,mode:'unknown'},3),null);
+});
+
+test('same-merchant history respects custom categories, transaction kind, and ambiguous history',async()=>{
+  const history = [
+    {id:'a',label:'RAIN + RIVER',kind:'expense',category:'Gifts',date:'2025-01-01',amountCents:500},
+    {id:'b',label:'Rain + River',kind:'income',category:'income',date:'2025-01-02',amountCents:600}
+  ];
+  const foo = categoryHistory(history);
+  assert.equal(foo('rain & river','expense'),'Gifts');
+  assert.equal(foo('rain and river','expense'),undefined);
+  assert.equal(foo('rain + river','income'),undefined);
+  assert.equal(categoryHistory([...history,{...history[0],category:'shopping'}])('Rain + River','expense'),undefined);
+  const table = parseCSV('Date,Description,Amount\n12/1/26,Rain + River,-5.00\n12/2/26,Rain + River,15.00');
+  const [expense,income]=await prepareImport(mapTable(table).records,history,'file');
+  assert.equal(expense.category,'Gifts');
+  assert.equal(income.category,'income');
+});
+
+test('receipts distinguish queued, confirmed, skipped, and conflicted outcomes',()=>{
+  const state={status:'offline'};
+  assert.match(receiptStatus({queued:2,saved:1,conflicts:1},state),/1 transaction saved to Windows.*2 transactions saved on this device.*1 sync conflict/);
+  assert.match(receiptStatus({undoRequested:true,undoQueued:1,skipped:1,undone:2},state),/2 transactions removed.*1 removal queued until Windows reconnects.*1 transaction skipped/);
+  assert.match(receiptStatus({queued:1},{status:'local',platform:'android',paired:false}),/until you pair with Windows/);
 });

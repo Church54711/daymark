@@ -117,6 +117,17 @@ func TestHostPairSyncConflictsAndRevoke(t *testing.T) {
 	phone("POST", "/api/pair/redeem", "", map[string]any{"code": "incorrect"}, 401)
 	pairing := phone("POST", "/api/pair/redeem", "", map[string]any{"code": code, "name": "Tina's phone"}, 200)
 	mobile := pairing["token"].(string)
+	if pairing["discovery"].(map[string]any)["addresses"].([]any)[0] != "127.0.0.1" {
+		t.Fatal("unexpected discovery address")
+	}
+	phone("GET", "/api/device-info", "", nil, 401)
+	info := phone("GET", "/api/device-info", mobile, nil, 200)
+	if info["hostId"] != pairing["hostId"] || info["entries"] != nil || info["token"] != nil {
+		t.Fatal("lightweight device identity returned unexpected fields")
+	}
+	if phone("GET", "/api/state", mobile, nil, 200)["discovery"] == nil {
+		t.Fatal("paired state lacks updated recovery metadata")
+	}
 	if pairing["hostId"] != f.h.store.data.HostID {
 		t.Fatal("unexpected host identity")
 	}
@@ -134,6 +145,9 @@ func TestHostPairSyncConflictsAndRevoke(t *testing.T) {
 		t.Fatal(version)
 	}
 	read := d("GET", "/api/state", agent, nil, 200)
+	if read["discovery"] != nil {
+		t.Fatal("agent received device discovery metadata")
+	}
 	if len(read["entries"].([]any)) != 1 {
 		t.Fatal("mobile entry missing from desktop")
 	}

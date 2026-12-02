@@ -1,8 +1,12 @@
+import { mountMonthlyBudgets } from "./monthly-budgets.js";
+export { monthlyBudgetProgress } from "./monthly-budgets.js";
+
 const defaults = Object.freeze({
   startingCents: 0, monthlyIncomeCents: 0, monthlyExpenseCents: 0,
   cutCents: 0, cutFrequency: "week", savingsStartDate: "",
   retirementCents: 0, contributionCents: 0, matchCents: 0,
-  annualRate: 5, years: 20, accountType: "401k"
+  annualRate: 5, years: 20, accountType: "401k",
+  monthlyLimits: Object.freeze({}), recurringEntries: Object.freeze([])
 });
 
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 2 });
@@ -27,6 +31,8 @@ function normalizedPlan(plan) {
   if (plan?.accountType === "roth") p.accountType = "roth";
   if (plan?.cutFrequency === "month") p.cutFrequency = "month";
   if (calendarDate(plan?.savingsStartDate)) p.savingsStartDate = plan.savingsStartDate;
+  p.monthlyLimits = Object.fromEntries(Object.entries(plan?.monthlyLimits || {}).sort(([a],[b]) => a.localeCompare(b)));
+  p.recurringEntries = structuredClone(plan?.recurringEntries || []);
   return p;
 }
 
@@ -80,6 +86,7 @@ export function retirementEstimate(plan = {}) {
 
 const savingsIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17l6-7 4 4 8-9m-6 0h6v6"/></svg>';
 const accountIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 20h18M5 17v-5m7 5V8m7 9V4"/></svg>';
+const budgetIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 9h8m-8 4h5m-5 4h3"/></svg>';
 
 function drawChart(points, projectedLabel, baselineLabel) {
   const values = points.flatMap(p => [p.baselineCents, p.projectedCents]);
@@ -103,7 +110,7 @@ function drawChart(points, projectedLabel, baselineLabel) {
       <path class="pl-trend" d="${main}"/>
       <path class="pl-baseline" d="${path("baselineCents")}"/>
     </svg>
-    <div class="pl-chart-dates" aria-hidden="true"><span>${points[0].label}</span><span>${mid}</span><span>${last.label}</span></div>
+    <div class="pl-chart-dates" aria-hidden="true"><span>${points[0].label === last.label ? "Start of day" : points[0].label}</span><span>${mid}</span><span>${last.label}</span></div>
   </div>`;
 }
 
@@ -188,6 +195,7 @@ function resultHTML(mode, p) {
     <p class="pl-period">${savings ? "By " : ""}${period}</p>
     ${drawChart(result.points, label, baselineLabel)}
     <div class="pl-legend" aria-hidden="true"><span>${label}</span><span>${baselineLabel}</span></div>
+    ${savings ? `<div class="pl-delta"><span>Year-end difference</span><strong>+${money(result.extraCents)}</strong></div>` : ""}
   </article>
   <div class="pl-card pl-breakdown"><h2>What makes up the estimate</h2>${metrics(group)}
     <p class="pl-advice">${advice}</p>
@@ -197,22 +205,23 @@ function resultHTML(mode, p) {
   </div>`;
 }
 
-export function mountPlanner(container, { client, notify = () => {} }) {
+export function mountPlanner(container, { client, notify = () => {}, periodState, initialFilter }) {
   const day = localDay(new Date());
   let state = client.snapshot();
   let savedPlan = normalizedPlan(state.plan);
   let draft = { ...savedPlan };
   let version = state.planVersion;
   let mode = "savings", dirty = false, stale = false, saving = false;
-  let previousMonth;
+  let previousMonth, closeBudgets;
   let active = true;
   container.innerHTML = `<div class="pl-page">
     <header class="pl-header"><h1>Planner</h1><p>Change an amount to preview its effect, then save the plan you want to keep.</p></header>
     <div class="pl-tabs" role="group" aria-label="Projection type">
       <button type="button" data-mode="savings" aria-pressed="true">${savingsIcon} Year-end savings</button>
       <button type="button" data-mode="retirement" aria-pressed="false">${accountIcon} Retirement</button>
+      <button type="button" data-mode="budgets" aria-pressed="false">${budgetIcon} Monthly budgets</button>
     </div>
-    <div class="pl-layout"><form class="pl-form"><div data-fields></div>
+    <div class="pl-budgets" hidden></div><div class="pl-layout"><form class="pl-form"><div class="pl-live-estimate" aria-label="Live estimate while editing"></div><div data-fields></div>
       <div class="pl-save-row"><button type="submit" class="pl-save">Save plan</button><span data-save-status role="status"></span></div>
       <p class="pl-error" data-error role="alert"></p>
     </form><section class="pl-results" aria-label="Live estimate"></section></div></div>`;
@@ -221,6 +230,8 @@ export function mountPlanner(container, { client, notify = () => {} }) {
   const results = page.querySelector(".pl-results"), status = page.querySelector("[data-save-status]");
   const error = page.querySelector("[data-error]");
   const saveButton = page.querySelector(".pl-save");
+  const live = page.querySelector(".pl-live-estimate");
+  const layout = page.querySelector(".pl-layout"), budgets = page.querySelector(".pl-budgets");
 
   function statusText() {
     saveButton.disabled = saving || !dirty || stale;
@@ -235,6 +246,7 @@ export function mountPlanner(container, { client, notify = () => {} }) {
     }
   }
   function updateResult() {
+    if (mode === "budgets") return;
     const match = fields.querySelector("[data-match]");
     if (match) {
       match.hidden = draft.accountType === "roth";
@@ -242,11 +254,14 @@ export function mountPlanner(container, { client, notify = () => {} }) {
     }
     const invalid = [...form.elements].find(el => el.willValidate && !el.validity.valid);
     if (invalid) {
+      live.textContent = "Check the highlighted value";
       results.innerHTML = '<div class="pl-card pl-outside"><h2>Check the highlighted value</h2><p>The estimate will update when the value is in range.</p></div>';
       invalid.setAttribute("aria-invalid", "true");
     } else {
       const tooMuch = mode === "savings" && draft.monthlyExpenseCents > 0 && (draft.cutFrequency === "week" ? draft.cutCents * 52 / 12 : draft.cutCents) > draft.monthlyExpenseCents;
       results.innerHTML = resultHTML(mode, draft);
+      const estimate = mode === "savings" ? forecast(draft) : retirementEstimate(draft);
+      live.innerHTML = `<span>${mode === "savings" ? "Year-end estimate" : "Retirement estimate"}</span><strong>${Number.isSafeInteger(estimate.projectedCents) ? money(estimate.projectedCents) : "Outside range"}</strong>`;
       const pastYear = mode === "savings" && calendarDate(draft.savingsStartDate)?.getUTCFullYear() < day.getUTCFullYear();
       if (tooMuch || pastYear) {
         const warning = document.createElement("p");
@@ -258,6 +273,7 @@ export function mountPlanner(container, { client, notify = () => {} }) {
     statusText();
   }
   function renderFields() {
+    if (mode === "budgets") return;
     previousMonth = ledgerTotals(state.entries || [], day);
     fields.innerHTML = formFields(mode, previousMonth);
     for (const control of fields.querySelectorAll("[name]")) {
@@ -278,10 +294,14 @@ export function mountPlanner(container, { client, notify = () => {} }) {
   }
   page.querySelectorAll("[data-mode]").forEach(button => {
     button.onclick = () => {
-      if (button.dataset.mode === mode || !form.reportValidity()) return;
+      if (button.dataset.mode === mode || saving || (mode !== "budgets" && !form.reportValidity())) return;
       mode = button.dataset.mode;
       page.querySelectorAll("[data-mode]").forEach(tab => tab.setAttribute("aria-pressed", String(tab === button)));
-      renderFields();
+      closeBudgets?.(); closeBudgets = null;
+      budgets.hidden = mode !== "budgets";
+      layout.hidden = mode === "budgets";
+      if (mode === "budgets") closeBudgets = mountMonthlyBudgets(budgets,{client,notify,anchor:periodState?.anchor});
+      else renderFields();
     };
   });
   form.addEventListener("input", event => {
@@ -338,8 +358,20 @@ export function mountPlanner(container, { client, notify = () => {} }) {
       version = next.planVersion;
       return;
     }
+    // Budget edits and reminder settings can change while a forecast draft is
+    // open. Carry them forward when the actual forecasting fields still agree.
+    const updated = normalizedPlan(next.plan);
+    const previousForecast = { ...savedPlan, monthlyLimits:null, recurringEntries:null };
+    const currentForecast = { ...updated, monthlyLimits:null, recurringEntries:null };
+    if (dirty && JSON.stringify(previousForecast) === JSON.stringify(currentForecast)) {
+      savedPlan = updated;
+      draft.monthlyLimits = updated.monthlyLimits; draft.recurringEntries = updated.recurringEntries;
+      version = next.planVersion;
+      return;
+    }
     if (dirty) { stale = true; statusText(); }
     else applySnapshot(next);
   });
-  return () => { active = false; unsubscribe?.(); };
+  if (initialFilter?.tab === "budgets") page.querySelector('[data-mode="budgets"]').click();
+  return () => { active = false; closeBudgets?.(); unsubscribe?.(); };
 }

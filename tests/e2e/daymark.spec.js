@@ -52,6 +52,12 @@ test('sample and real ledgers stay separate, and a transaction can be edited and
   await page.reload();
   await navigate(page, 'Activity');
   await expect(page.getByRole('button', { name: /QA neighborhood café/ })).toContainText('7.25');
+  await page.getByRole('button', { name: /QA neighborhood café/ }).click();
+  await button(dialog, 'Delete entry').click();
+  await button(dialog, 'Delete entry').click();
+  await expect.poll(async () => (await ledgerState(page)).entries.length).toBe(0);
+  await button(page, 'Undo').click();
+  await expect.poll(async () => (await ledgerState(page)).entries.map(row => row.amountCents)).toEqual([725]);
 });
 
 test('month, year, savings and retirement use the real ledger and saved assumptions', async ({ page, host }) => {
@@ -144,18 +150,45 @@ test('an unpaired mobile ledger survives refresh and syncs both ways after pairi
     await expect(page.getByRole('dialog')).toBeHidden();
     await navigate(page, 'Activity');
     await expect(page.getByRole('button', { name: /QA mobile milk tea/ })).toBeVisible();
+    await navigate(page, 'Connections');
+    const listDevices = () => page.evaluate(async () => (await import('/client.js')).client.request('GET', '/api/devices'));
+    const before = (await listDevices()).devices.map(item => item.id);
+    await page.getByText('Windows host options', { exact: true }).click();
+    await button(page, 'Turn off phone sync').click();
+    await button(page.getByRole('dialog'), 'Turn off phone sync').click();
+    await expect(button(page, 'Enable phone sync')).toBeVisible();
+    await host.verifyListeners([desktopPort]);
+    await navigate(mobile, 'Overview');
+    await addExpense(mobile, 'QA waiting for Wi-Fi', '3.45');
+    expect((await snapshot(mobile)).pending).toBeGreaterThan(0);
+    await button(page, 'Enable phone sync').click();
+    await button(page, 'Enable and pair').click();
+    await page.getByText('Manual pairing details', { exact: true }).click();
+    const updatedURL = await page.getByLabel('Computer address').inputValue();
+    expect(updatedURL).not.toBe(url);
+    await expect(page.getByLabel('Computer fingerprint')).toHaveValue(fingerprint);
+    await host.verifyListeners([desktopPort, new URL(updatedURL).port]);
+    await navigate(mobile, 'Connections');
+    await button(mobile, 'Update computer address').click();
+    await mobile.getByLabel('New computer address').fill(updatedURL);
+    await button(mobile, 'Verify address').click();
+    await button(mobile, 'Update address').click();
+    await expect(mobile.getByRole('dialog')).toBeHidden();
+    await expect.poll(async () => (await ledgerState(page)).entries.find(row => row.label === 'QA waiting for Wi-Fi')?.amountCents).toBe(345);
+    expect((await listDevices()).devices.map(item => item.id)).toEqual(before);
   } finally {
     await phone.close();
   }
 });
 
-test('CSV preview allows corrections, then identifies duplicate rows on reimport', async ({ page, host }) => {
+test('CSV preview, duplicate checks and undo protect subsequent edits across reloads', async ({ page, host }) => {
   await openLedger(page, host.url);
   const date = sampleEntries()[0].date;
   const csv = {
     name: 'Checking statement.csv', mimeType: 'text/csv',
     buffer: Buffer.from('Date,Description,Amount\r\n' +
-      date + ',"Tiny tea, north",-5.75\r\n' + date + ',Weekend pay,220.00\r\n')
+      date + ',"Tiny tea, north",-5.75\r\n' + date + ',Weekend pay,220.00\r\n' +
+      date + ',Transfer to savings,-50.00\r\n')
   };
   const preview = async () => {
     await button(page, 'Import statement').first().click();
@@ -165,6 +198,10 @@ test('CSV preview allows corrections, then identifies duplicate rows on reimport
   };
   await preview();
   expect((await ledgerState(page)).entries).toHaveLength(0);
+  const bulk = page.getByRole('checkbox', { name: 'Select all unflagged' });
+  await bulk.uncheck();
+  await bulk.check();
+  await expect(page.getByRole('checkbox', {name: 'Select Transfer to savings'})).not.toBeChecked();
   await button(page, 'Edit Tiny tea, north').click();
   await page.getByRole('dialog').getByRole('combobox', { name: /^Category/ }).selectOption('coffee');
   await button(page, 'Apply edits').click();
@@ -181,6 +218,24 @@ test('CSV preview allows corrections, then identifies duplicate rows on reimport
   await preview();
   await expect(button(page, 'Add 0 transactions')).toBeDisabled();
   await expect(page.getByRole('checkbox', { name: 'Select Tiny tea, north' })).toBeDisabled();
+  await button(page, 'Close dialog').click();
+  await navigate(page, 'Activity');
+  await page.getByRole('button', { name: /Tiny tea, north/ }).click();
+  const edit = page.getByRole('dialog');
+  await edit.getByLabel('Description', { exact: true }).fill('Tiny tea, corrected');
+  await button(edit, 'Save changes').click();
+  await expect.poll(async () => (await ledgerState(page)).entries.some(row => row.label === 'Tiny tea, corrected')).toBeTruthy();
+  await page.reload();
+  await navigate(page, 'Overview');
+  await button(page, 'Import statement').first().click();
+  await button(page, 'Undo last import').click();
+  await button(page, 'Undo import').click();
+  await expect.poll(async () => (await ledgerState(page)).entries.map(row => row.label)).toEqual(['Tiny tea, corrected']);
+  if (await page.getByRole('dialog').isVisible()) await button(page, 'Close dialog').click();
+  await preview();
+  await expect(page.getByRole('checkbox', { name: 'Select Tiny tea, north' })).toBeDisabled();
+  await button(page, 'Add 1 transaction').click();
+  await expect.poll(async () => (await ledgerState(page)).entries.map(row => row.label).sort()).toEqual(['Tiny tea, corrected', 'Weekend pay']);
 });
 
 test('a text-based PDF is read locally through the bundled PDF worker', async ({ browser, page, host }) => {
@@ -204,12 +259,18 @@ test('a text-based PDF is read locally through the bundled PDF worker', async ({
 
 test('a local AI connection sends only the context selected for each question', async ({ page, host }) => {
   const requests = [];
+  const answer = '**Housing** was your largest expense at $1,250.\n\n- Groceries came to $217.51.\n- Coffee and tea came to $11.65.';
   const server = createServer(async (req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.method === 'GET' && req.url === '/v1/models') {
+      res.end(JSON.stringify({data:[{id:'test-local-model'}]}));
+      return;
+    }
     let text = '';
     for await (const chunk of req) text += chunk;
     requests.push({ path: req.url, body: JSON.parse(text) });
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ choices: [{ message: { content: 'Example answer from a test model.' } }] }));
+    const content = requests.length === 1 ? answer + '\n\n<em>Example label</em>' : answer;
+    res.end(JSON.stringify({ choices: [{ message: { content } }] }));
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -220,20 +281,25 @@ test('a local AI connection sends only the context selected for each question', 
     await button(page, 'Provider settings').click();
     const dialog = page.getByRole('dialog');
     await dialog.getByLabel('Server URL', { exact: false }).fill('http://127.0.0.1:' + server.address().port + '/v1');
-    await dialog.getByLabel('Model ID').fill('test-local-model');
+    await button(dialog, 'Find models').click();
+    await expect(dialog.getByLabel('Model ID')).toHaveValue('test-local-model');
     await button(dialog, 'Save connection').click();
     await expect(dialog).toBeHidden();
     expect(requests).toHaveLength(0);
     await page.getByLabel('Your question').fill('Where did my money go?');
     await button(page, 'Ask local model').click();
-    await expect(page.getByText('Example answer from a test model.')).toBeVisible();
+    await expect(page.locator('.ai-answer strong')).toHaveText('Housing');
+    await expect(page.locator('.ai-answer li')).toHaveCount(2);
+    await expect(page.locator('.ai-answer')).toContainText('<em>Example label</em>');
+    await expect(page.locator('.ai-answer em')).toHaveCount(0);
     expect(requests[0].path).toBe('/v1/chat/completions');
     expect(JSON.stringify(requests[0].body)).not.toContain('Jasmine milk tea');
     await page.getByLabel('Individual transactions').check();
     await button(page, 'Ask local model').click();
     await expect.poll(() => requests.length).toBe(2);
     expect(JSON.stringify(requests[1].body)).toContain('Jasmine milk tea');
-    await capture(page, 'desktop-assistant');
+    await expect(page.locator('.ai-answer')).not.toContainText('Example label');
+    await capture(page, 'desktop-assistant', { fullPage: true });
   } finally {
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));

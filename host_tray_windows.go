@@ -51,6 +51,12 @@ func showHostError(err error) {
 	hostUser32.NewProc("MessageBoxW").Call(0, uintptr(unsafe.Pointer(u16Tray(err.Error()))), uintptr(unsafe.Pointer(u16Tray("Daymark could not open"))), 0x10)
 }
 
+func confirmLedgerRecovery(message string) bool {
+	// MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 (decline by default).
+	choice, _, _ := hostUser32.NewProc("MessageBoxW").Call(0, uintptr(unsafe.Pointer(u16Tray(message))), uintptr(unsafe.Pointer(u16Tray("Restore Daymark's previous save?"))), 0x134)
+	return choice == 6
+}
+
 func startHostTray(open, quit func()) (func(), error) {
 	type trayReady struct {
 		window uintptr

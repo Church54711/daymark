@@ -94,7 +94,7 @@ export function parseCSV(text) {
   const dates = rows.map(row=>row[best.mapping.date]).filter(Boolean);
   const likelyDMY = dates.some(v=>parseDate(v,'dmy') && !parseDate(v,'mdy')) && !dates.some(v=>parseDate(v,'mdy') && !parseDate(v,'dmy'));
   const split = best.mapping.debit >= 0 || best.mapping.credit >= 0;
-  return {format:'csv', headers:best.headers, rows, offsets,
+  return {format:'csv', hasHeader:first !== best.index, headers:best.headers, rows, offsets,
     mapping:{...best.mapping, mode:split ? 'split' : 'signed', positive:'income', dateOrder:likelyDMY ? 'dmy' : 'mdy'}};
 }
 
@@ -321,8 +321,49 @@ export async function digest(value) {
   return Array.from(hash, byte=>byte.toString(16).padStart(2,'0')).join('');
 }
 
+// Only a digest of the ordered headers and these numeric/enum choices are
+// stored. Headerless files include example transactions in the column captions.
+export async function layoutSignature(table) {
+  if (table.format !== 'csv' || !table.hasHeader) return null;
+  return digest(JSON.stringify(table.headers.map(h=>h.normalize('NFKC').trim().toLowerCase())));
+}
+export function copyMapping(mapping, columnCount) {
+  if (!mapping || typeof mapping !== 'object') return null;
+  const copy = {};
+  for (const key of Object.keys(aliases)) {
+    const col = mapping[key];
+    if (!Number.isInteger(col) || col < -1 || col >= columnCount) return null;
+    copy[key] = col;
+  }
+  if (!['split','signed'].includes(mapping.mode) || !['expense','income'].includes(mapping.positive) ||
+      !['mdy','dmy'].includes(mapping.dateOrder)) return null;
+  Object.assign(copy,{mode:mapping.mode,positive:mapping.positive,dateOrder:mapping.dateOrder});
+  return mappingError(copy) ? null : copy;
+}
+
+export function bulkSelectable(row) { return !row.already && !row.possible && !row.transfer; }
+
+const merchantKey = label => label.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
+export function categoryHistory(entries) {
+  const byMerchant = new Map();
+  for (const entry of entries) {
+    if (entry.kind !== 'expense' || !entry.category || entry.category === 'income') continue;
+    const merchant = merchantKey(entry.label);
+    if (!merchant) continue;
+    if (!byMerchant.has(merchant)) byMerchant.set(merchant,new Map());
+    const counts = byMerchant.get(merchant);
+    counts.set(entry.category,(counts.get(entry.category) || 0)+1);
+  }
+  const hints = new Map();
+  for (const [merchant,counts] of byMerchant) {
+    const ranked = [...counts].sort((a,b)=>b[1]-a[1]);
+    if (ranked.length === 1 || ranked[0][1] > ranked[1][1]) hints.set(merchant,ranked[0][0]);
+  }
+  return (label,kind)=>kind === 'expense' ? hints.get(merchantKey(label)) : undefined;
+}
+
 const keyFor = row => JSON.stringify([row.date,row.kind,row.amountCents,row.label.toLowerCase().replace(/\s+/g,' ').trim()]);
-export async function prepareImport(records, entries, fileDigest) {
+export async function prepareImport(records, entries, fileDigest, history=categoryHistory(entries)) {
   const candidates = await Promise.all(records.map(async raw => {
     const source = raw.sourceKey.startsWith('ofx:') ? raw.sourceKey : fileDigest + ':' + raw.sourceKey;
     return {...raw,id:'imp-' + (await digest(source)).slice(0,40)};
@@ -342,6 +383,8 @@ export async function prepareImport(records, entries, fileDigest) {
     if (possible) counts.set(key,count - 1);
     seen.add(candidate.id);
     const transfer = /\b(transfer (?:to|from)|credit card payment|payment thank you|payment received thank you)\b/i.test(candidate.label);
-    return {...candidate,already,possible,transfer,selected:!already && !possible && !transfer};
+    const categoryHint = history(candidate.label,candidate.kind);
+    return {...candidate,category:categoryHint || candidate.category,categoryHint,already,possible,transfer,
+      selected:bulkSelectable({already,possible,transfer})};
   });
 }

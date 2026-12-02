@@ -8,18 +8,20 @@ import (
 const maxImportBatch = 32
 
 type importReceipt struct {
-	ID      string `json:"id"`
-	Status  int    `json:"status"`
-	Version int64  `json:"version"`
-	Deleted bool   `json:"deleted,omitempty"`
-	Error   string `json:"error,omitempty"`
+	ID       string `json:"id"`
+	Status   int    `json:"status"`
+	Version  int64  `json:"version"`
+	Deleted  bool   `json:"deleted,omitempty"`
+	Error    string `json:"error,omitempty"`
+	Existing bool   `json:"existing,omitempty"`
 }
 
 // Each entry is a create with baseVersion zero. Independent successes are
 // persisted together and returned only after the entire file is committed.
 func (h *financeHost) importEntries(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Entries []ledgerEntry `json:"entries"`
+		Entries     []ledgerEntry `json:"entries"`
+		MutationIDs []string      `json:"mutationIds,omitempty"`
 	}
 	if !readHostJSON(w, r, &in) {
 		return
@@ -29,6 +31,16 @@ func (h *financeHost) importEntries(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	seen := make(map[string]bool, len(in.Entries))
+	if len(in.MutationIDs) > 0 && len(in.MutationIDs) != len(in.Entries) {
+		hostError(w, 400, "Supply one mutation ID per row.")
+		return
+	}
+	for _, id := range in.MutationIDs {
+		if id != "" && !validRecordID.MatchString(id) {
+			hostError(w, 400, "Invalid import mutation ID.")
+			return
+		}
+	}
 	for _, e := range in.Entries {
 		if seen[e.ID] {
 			hostError(w, 400, "Each import request must contain distinct transaction IDs.")
@@ -43,6 +55,10 @@ func (h *financeHost) importEntries(w http.ResponseWriter, r *http.Request) {
 	changed := false
 	for i := range in.Entries {
 		entry := &in.Entries[i]
+		mutationID := ""
+		if len(in.MutationIDs) > 0 {
+			mutationID = in.MutationIDs[i]
+		}
 		receipt := importReceipt{ID: entry.ID, Status: 200, Version: 1}
 		if err := entry.validate(entry.ID); err != nil {
 			receipt.Status, receipt.Version, receipt.Error = 400, 0, err.Error()
@@ -50,6 +66,8 @@ func (h *financeHost) importEntries(w http.ResponseWriter, r *http.Request) {
 			entry.Version = rec.Version
 			if rec.Version != 1 || rec.Entry == nil || *entry != *rec.Entry {
 				receipt.Status, receipt.Version, receipt.Deleted, receipt.Error = 409, rec.Version, rec.Entry == nil, "Another device changed this record. Review the latest version."
+			} else {
+				receipt.Existing = mutationID != "" && mutationID != rec.MutationID
 			}
 		} else {
 			if !changed {
@@ -57,7 +75,7 @@ func (h *financeHost) importEntries(w http.ResponseWriter, r *http.Request) {
 				changed = true
 			}
 			entry.Version = 1
-			d.Entries[entry.ID] = entryRecord{Entry: entry, Version: 1}
+			d.Entries[entry.ID] = entryRecord{Entry: entry, Version: 1, MutationID: mutationID}
 		}
 		receipts = append(receipts, receipt)
 	}

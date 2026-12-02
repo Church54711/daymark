@@ -62,21 +62,43 @@ func (e *ledgerEntry) validate(id string) error {
 }
 
 type savingsPlan struct {
-	SavingsStartDate    string  `json:"savingsStartDate,omitempty"`
-	StartingCents       int64   `json:"startingCents"`
-	MonthlyIncomeCents  int64   `json:"monthlyIncomeCents"`
-	MonthlyExpenseCents int64   `json:"monthlyExpenseCents"`
-	CutCents            int64   `json:"cutCents"`
-	CutFrequency        string  `json:"cutFrequency"`
-	RetirementCents     int64   `json:"retirementCents"`
-	ContributionCents   int64   `json:"contributionCents"`
-	MatchCents          int64   `json:"matchCents"`
-	AnnualRate          float64 `json:"annualRate"`
-	Years               int     `json:"years"`
-	AccountType         string  `json:"accountType"`
+	MonthlyLimits       map[string]int64    `json:"monthlyLimits"`
+	RecurringEntries    []recurringTemplate `json:"recurringEntries"`
+	SavingsStartDate    string              `json:"savingsStartDate,omitempty"`
+	StartingCents       int64               `json:"startingCents"`
+	MonthlyIncomeCents  int64               `json:"monthlyIncomeCents"`
+	MonthlyExpenseCents int64               `json:"monthlyExpenseCents"`
+	CutCents            int64               `json:"cutCents"`
+	CutFrequency        string              `json:"cutFrequency"`
+	RetirementCents     int64               `json:"retirementCents"`
+	ContributionCents   int64               `json:"contributionCents"`
+	MatchCents          int64               `json:"matchCents"`
+	AnnualRate          float64             `json:"annualRate"`
+	Years               int                 `json:"years"`
+	AccountType         string              `json:"accountType"`
 }
 
 func (p *savingsPlan) validate() error {
+	if len(p.MonthlyLimits) > 200 {
+		return errors.New("Use at most 200 monthly category targets.")
+	}
+	for key, amount := range p.MonthlyLimits {
+		if key == "" || strings.TrimSpace(key) != key || utf8.RuneCountInString(key) > 80 || key == "income" || key == "__proto__" || key == "prototype" || key == "constructor" {
+			return errors.New("Choose a valid spending category for each monthly target.")
+		}
+		if amount < 1 || amount > maxMoney {
+			return errors.New("Monthly targets must be between one cent and one trillion dollars.")
+		}
+	}
+	if !validRecurringTemplates(p.RecurringEntries) {
+		return errors.New("Check the monthly entry templates and their scheduled dates.")
+	}
+	if p.MonthlyLimits == nil {
+		p.MonthlyLimits = map[string]int64{}
+	}
+	if p.RecurringEntries == nil {
+		p.RecurringEntries = []recurringTemplate{}
+	}
 	if p.SavingsStartDate != "" {
 		d, err := time.Parse("2006-01-02", p.SavingsStartDate)
 		if err != nil || d.Year() < 1 {
@@ -107,8 +129,10 @@ func (p *savingsPlan) validate() error {
 }
 
 type entryRecord struct {
-	Entry   *ledgerEntry `json:"entry,omitempty"`
-	Version int64        `json:"version"`
+	Entry        *ledgerEntry `json:"entry,omitempty"`
+	Version      int64        `json:"version"`
+	MutationID   string       `json:"mutationId,omitempty"`
+	UndoDeletion bool         `json:"undoDeletion,omitempty"`
 }
 
 type pairedDevice struct {
@@ -133,6 +157,8 @@ type ledgerStore struct {
 	mu   sync.Mutex
 	path string
 	data ledgerFile
+	// Exact previous committed bytes, already protected by Windows DPAPI.
+	committed []byte
 }
 
 func randomToken() string {
@@ -155,7 +181,12 @@ func openLedger(dir string) (*ledgerStore, error) {
 	st := &ledgerStore{path: filepath.Join(dir, "ledger.v1")}
 	b, err := os.ReadFile(st.path)
 	if errors.Is(err, os.ErrNotExist) {
-		d := ledgerFile{Schema: 1, HostID: randomToken(), Entries: make(map[string]entryRecord), Devices: make(map[string]pairedDevice), Plan: savingsPlan{Years: 20, AnnualRate: 5, CutFrequency: "week", AccountType: "401k"}}
+		if _, backupErr := os.Stat(st.path + ".previous"); backupErr == nil {
+			return nil, fmt.Errorf("%w: the primary ledger is missing", errDamagedLedger)
+		} else if !errors.Is(backupErr, os.ErrNotExist) {
+			return nil, backupErr
+		}
+		d := ledgerFile{Schema: 1, HostID: randomToken(), Entries: make(map[string]entryRecord), Devices: make(map[string]pairedDevice), Plan: savingsPlan{Years: 20, AnnualRate: 5, CutFrequency: "week", AccountType: "401k", MonthlyLimits: map[string]int64{}, RecurringEntries: []recurringTemplate{}}}
 		if err = st.save(d); err != nil {
 			return nil, err
 		}
@@ -164,20 +195,10 @@ func openLedger(dir string) (*ledgerStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	b, err = unprotectPrivate(b)
-	if err != nil {
-		return nil, fmt.Errorf("cannot unlock ledger: %w", err)
+	if st.data, err = decodeLedger(b); err != nil {
+		return nil, err
 	}
-	if err = json.Unmarshal(b, &st.data); err != nil {
-		return nil, fmt.Errorf("cannot read ledger: %w", err)
-	}
-	d := &st.data
-	if d.Schema != 1 || d.HostID == "" || d.Entries == nil || d.Devices == nil || d.PlanVersion < 0 {
-		return nil, errors.New("unrecognized ledger format")
-	}
-	if err = d.Plan.validate(); err != nil {
-		return nil, fmt.Errorf("invalid saved plan: %w", err)
-	}
+	st.committed = b
 	return st, nil
 }
 
@@ -192,10 +213,16 @@ func (st *ledgerStore) save(d ledgerFile) error {
 	if err != nil {
 		return err
 	}
+	if len(st.committed) > 0 {
+		if err = writePrivateAtomic(st.path+".previous", st.committed); err != nil {
+			return fmt.Errorf("could not protect the previous ledger save: %w", err)
+		}
+	}
 	if err = writePrivateAtomic(st.path, b); err != nil {
 		return err
 	}
 	st.data = d
+	st.committed = b
 	return nil
 }
 

@@ -49,6 +49,9 @@ func main() {
 		return
 	}
 	if err := runHost(); err != nil {
+		if errors.Is(err, errRecoveryDeclined) {
+			return
+		}
 		fmt.Fprintln(os.Stderr, err)
 		if len(os.Args) == 1 {
 			showHostError(err)
@@ -63,6 +66,7 @@ func runHost() error {
 	syncPort := flag.Int("sync-port", 47832, "HTTPS device sync port (0 selects a free port)")
 	syncBind := flag.String("sync-bind", "", "address for explicitly enabled phone sync (headless default 127.0.0.1)")
 	noOpen := flag.Bool("no-open", false, "serve without opening the app window")
+	recoverLedger := flag.Bool("recover-ledger", false, "restore the previous local save only if the current ledger is unreadable")
 	printURL := flag.Bool("print-url", false, "print the private desktop launch URL to this terminal")
 	flag.Parse()
 	if *syncBind == "" {
@@ -112,7 +116,11 @@ func runHost() error {
 	if err = os.Remove(infoPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	st, err := openLedger(profile)
+	var askRecovery func(string) bool
+	if !*noOpen {
+		askRecovery = confirmLedgerRecovery
+	}
+	st, err := openOrRecoverLedger(profile, *recoverLedger, askRecovery)
 	if err != nil {
 		return err
 	}

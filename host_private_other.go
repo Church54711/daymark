@@ -11,7 +11,8 @@ import (
 func startHostTray(open, quit func()) (func(), error) {
 	return nil, errors.New("Windows system tray unavailable")
 }
-func showHostError(err error) {}
+func showHostError(err error)           {}
+func confirmLedgerRecovery(string) bool { return false }
 
 func protectPrivate(b []byte) ([]byte, error)   { return b, nil }
 func unprotectPrivate(b []byte) ([]byte, error) { return b, nil }

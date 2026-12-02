@@ -42,12 +42,33 @@ function navHtml() {
 document
   .querySelectorAll(".primary-nav,.mobile-nav")
   .forEach((el) => (el.innerHTML = navHtml()));
-function notify(message) {
+function notify(message, action) {
   const el = document.querySelector("#notice");
   el.textContent = message;
+  if (action) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = action.label;
+    button.onclick = async () => {
+      button.disabled = true;
+      try {
+        await action.run();
+      } catch (error) {
+        notify(error.message);
+      }
+    };
+    el.append(button);
+  }
   el.classList.add("shown");
   clearTimeout(notifyTimer);
-  notifyTimer = setTimeout(() => el.classList.remove("shown"), 3500);
+  notifyTimer = setTimeout(
+    () => {
+      if (el.contains(document.activeElement)) return;
+      el.classList.remove("shown");
+      el.replaceChildren();
+    },
+    action ? 15000 : 3500,
+  );
 }
 function openDialog(title, body, options = {}) {
   document.querySelector("#dialog-title").textContent = title;

@@ -23,19 +23,35 @@ final class HostTransport {
     private static final int MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
     private static final Pattern FINGERPRINT = Pattern.compile("[0-9a-f]{64}");
     private static final Pattern ENTRY_PATH = Pattern.compile("/api/entries/[A-Za-z0-9_-]{1,128}");
+    private static final Pattern PRIVATE_ORIGIN = Pattern.compile(
+            "https://([0-9.]+)(?::([1-9][0-9]{0,4}))?/?", Pattern.CASE_INSENSITIVE);
 
     static String checkedOrigin(String input) {
-        try {
-            URI uri = URI.create(input.trim());
-            if ("https".equalsIgnoreCase(uri.getScheme()) && uri.getHost() != null
-                    && uri.getRawUserInfo() == null && uri.getRawQuery() == null
-                    && uri.getRawFragment() == null && uri.getPort() >= -1
-                    && uri.getPort() != 0 && uri.getPort() <= 65535
-                    && (uri.getRawPath().isEmpty() || "/".equals(uri.getRawPath()))) {
-                return "https://" + uri.getRawAuthority();
+        java.util.regex.Matcher parsed = PRIVATE_ORIGIN.matcher(input == null ? "" : input.trim());
+        if (parsed.matches() && isPrivateIPv4(parsed.group(1))) {
+            String port = parsed.group(2);
+            if (port == null || Integer.parseInt(port) <= 65535) {
+                return "https://" + parsed.group(1) + (port == null ? "" : ":" + port);
             }
-        } catch (IllegalArgumentException ignored) { }
-        throw new IllegalArgumentException("Enter the HTTPS address shown in Daymark on Windows.");
+        }
+        throw new IllegalArgumentException("Enter the private HTTPS IPv4 address shown in Daymark on Windows.");
+    }
+
+    static boolean isPrivateIPv4(String address) {
+        if (address == null || address.length() > 15) return false;
+        String[] parts = address.split("\\.", -1);
+        if (parts.length != 4) return false;
+        int[] octets = new int[4];
+        for (int i = 0; i < 4; i++) {
+            String part = parts[i];
+            if (part.isEmpty() || part.length() > 3 || part.length() > 1 && part.startsWith("0")) return false;
+            for (int j = 0; j < part.length(); j++) if (part.charAt(j) < '0' || part.charAt(j) > '9') return false;
+            octets[i] = Integer.parseInt(part);
+            if (octets[i] > 255) return false;
+        }
+        return octets[0] == 10 || octets[0] == 192 && octets[1] == 168
+                || octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31
+                || octets[0] == 100 && octets[1] >= 64 && octets[1] <= 127;
     }
 
     static String checkedFingerprint(String fingerprint) {
@@ -49,6 +65,7 @@ final class HostTransport {
     static boolean isLedgerRequest(String method, String path) {
         return ("GET".equals(method) && "/api/state".equals(path))
                 || ("POST".equals(method) && "/api/import".equals(path))
+                || ("PUT".equals(method) && path.matches("/api/restore/[A-Za-z0-9_-]{1,80}"))
                 || ("PUT".equals(method) && "/api/plan".equals(path))
                 || (("PUT".equals(method) || "DELETE".equals(method)) && ENTRY_PATH.matcher(path).matches());
     }
@@ -63,6 +80,22 @@ final class HostTransport {
     // its LAN address changes. Check during the TLS handshake, before sending the code or token.
     static Reply send(String origin, String fingerprint, String token, String method,
                       String path, String body) throws IOException, GeneralSecurityException {
+        return send(origin, fingerprint, token, method, path, body, 3000, 10000);
+    }
+
+    static Reply send(String origin, String fingerprint, String token, String method,
+                      String path, String body, int connectTimeout, int readTimeout)
+            throws IOException, GeneralSecurityException {
+        HttpsURLConnection connection = (HttpsURLConnection) URI.create(checkedOrigin(origin) + path)
+                .toURL().openConnection(Proxy.NO_PROXY);
+        return exchange(connection, fingerprint, token, method, body, connectTimeout, readTimeout);
+    }
+
+    // Tests can inject a loopback fixture connection here, below the production
+    // origin policy. No production caller can pair with a loopback address.
+    static Reply exchange(HttpsURLConnection connection, String fingerprint, String token,
+                          String method, String body, int connectTimeout, int readTimeout)
+            throws IOException, GeneralSecurityException {
         byte[] pin = decodeFingerprint(checkedFingerprint(fingerprint));
         X509TrustManager trust = new X509TrustManager() {
             public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
@@ -78,8 +111,6 @@ final class HostTransport {
         };
         SSLContext tls = SSLContext.getInstance("TLS");
         tls.init(null, new TrustManager[]{trust}, null);
-        HttpsURLConnection connection = (HttpsURLConnection) URI.create(checkedOrigin(origin) + path)
-                .toURL().openConnection(Proxy.NO_PROXY);
         try {
             connection.setSSLSocketFactory(tls.getSocketFactory());
             connection.setHostnameVerifier((host, session) -> {
@@ -89,8 +120,8 @@ final class HostTransport {
             });
             connection.setInstanceFollowRedirects(false);
             connection.setUseCaches(false);
-            connection.setConnectTimeout(6000);
-            connection.setReadTimeout(10000);
+            connection.setConnectTimeout(connectTimeout);
+            connection.setReadTimeout(readTimeout);
             connection.setRequestMethod(method);
             connection.setRequestProperty("Accept", "application/json");
             if (token != null) connection.setRequestProperty("Authorization", "Bearer " + token);

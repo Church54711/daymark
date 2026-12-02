@@ -9,6 +9,9 @@ import {
   bucket,
   entryRows,
 } from "./ledger-ui.js";
+import { annualChart } from "./annual.js";
+import { monthlyBudgetProgress } from "./monthly-budgets.js";
+import { mountBackupReminder } from "./connections.js";
 import { forecast } from "./planner.js";
 
 function bounds(anchor, unit, offset = 0) {
@@ -66,11 +69,15 @@ function metrics(rows) {
     "</div>"
   );
 }
-function spending(rows) {
+function spending(rows, excludeHousing) {
+  if (excludeHousing)
+    rows = rows.filter((entry) => entry.category !== "housing");
   const groups = bucket(rows),
     total = groups.reduce((a, g) => a + g[1], 0);
   const center =
-    '<div class="donut-center"><small>Total spent</small><strong>' +
+    '<div class="donut-center"><small>' +
+    (excludeHousing ? "Other spending" : "Total spent") +
+    "</small><strong>" +
     money(total) +
     "</strong></div>";
   if (!total)
@@ -120,7 +127,7 @@ function spending(rows) {
     "</span><b>" +
     money(amount) +
     "</b><small>" +
-    Math.round((amount / total) * 100) +
+    (amount / total < 0.005 ? "&lt;1" : Math.round((amount / total) * 100)) +
     "%</small></button>";
   return (
     '<div class="chart-content"><div class="donut"><svg viewBox="0 0 180 180" role="img" aria-label="Spending by category. Amounts are listed alongside the chart.">' +
@@ -137,6 +144,33 @@ function spending(rows) {
         "</details>"
       : "") +
     "</div></div>"
+  );
+}
+function budgetSummary(snapshot, month) {
+  const targets = monthlyBudgetProgress(snapshot.plan, snapshot.entries, month);
+  if (!targets.length) return "";
+  const { category, spentCents, limitCents, remainingCents, percent } =
+    targets[0];
+  const label = esc(cat(category)[0]);
+  const balance =
+    money(Math.abs(remainingCents)) +
+    (remainingCents < 0 ? " over target" : " left");
+  return (
+    '<div class="budget-glance"><div><strong>' +
+    label +
+    "</strong><span>" +
+    balance +
+    '</span></div><progress aria-label="' +
+    label +
+    ' monthly target" aria-valuetext="' +
+    money(spentCents) +
+    " of " +
+    money(limitCents) +
+    '" value="' +
+    Math.min(percent, 100) +
+    '" max="100"></progress><button class="inline-link" data-action="budgets">View monthly targets ' +
+    icon("arrow", 14) +
+    "</button></div>"
   );
 }
 function hero(snapshot, firstRun) {
@@ -169,21 +203,30 @@ function hero(snapshot, firstRun) {
   );
 }
 function insight(rows) {
-  const cups = rows.filter(
-    (e) => e.kind === "expense" && e.category === "coffee",
+  const flexible = ["coffee", "dining", "shopping", "fun"];
+  const relevant = rows.filter(
+    (e) => e.kind === "expense" && flexible.includes(e.category),
   );
-  if (!cups.length) return "";
+  const key =
+    flexible.find(
+      (k) => relevant.filter((e) => e.category === k).length >= 2,
+    ) || relevant[0]?.category;
+  if (!key) return "";
+  const purchases = relevant.filter((e) => e.category === key);
   const average = Math.round(
-    cups.reduce((s, e) => s + e.amountCents, 0) / cups.length,
+    purchases.reduce((sum, entry) => sum + entry.amountCents, 0) /
+      purchases.length,
   );
   return (
     '<aside class="insight"><span class="insight-icon">' +
     icon("leaf", 21) +
-    "</span><div><h3>A small savings idea</h3><p>Your average coffee or tea entry was " +
+    "</span><div><h3>A small savings idea</h3><p>Your average " +
+    esc(cat(key)[0].toLowerCase()) +
+    " purchase was " +
     money(average) +
-    ". Skipping one similar purchase each week for 52 weeks would free up <b>" +
-    money(52 * average) +
-    '</b>.</p></div><button class="inline-link" data-action="plan">Try a scenario ' +
+    ". One fewer each month would free up <b>" +
+    money(average * 12) +
+    '</b> over a year.</p></div><button class="inline-link" data-action="plan">Try a scenario ' +
     icon("arrow", 15) +
     "</button></aside>"
   );
@@ -202,6 +245,11 @@ export function mountOverview(container, ctx) {
   } = ctx;
   let currentRows = [],
     currentRange;
+  let excludeHousing = false,
+    showingWithoutHousing = false;
+  const phone = matchMedia("(max-width:760px)");
+  const reminder = document.createElement("div");
+  let stopReminder;
   function draw() {
     const s = client.snapshot(),
       today = new Date();
@@ -211,6 +259,10 @@ export function mountOverview(container, ctx) {
       .filter((e) => e.date >= range.from && e.date <= range.to)
       .sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id));
     currentRows = rows;
+    const canExcludeHousing =
+      rows.some((e) => e.kind === "expense" && e.category === "housing") &&
+      rows.some((e) => e.kind === "expense" && e.category !== "housing");
+    showingWithoutHousing = excludeHousing && canExcludeHousing;
     const month = periodState.unit === "month",
       period = range.start.toLocaleDateString(
         "en-US",
@@ -246,11 +298,18 @@ export function mountOverview(container, ctx) {
       !month +
       '">Year</button></div></div>' +
       metrics(rows) +
+      (month ? "" : annualChart(rows, range.start.getFullYear())) +
       "</section>" +
-      '<div class="overview-grid"><section class="panel spend-panel"><div class="panel-head"><h2>Spending breakdown</h2><span class="panel-icon">' +
-      icon("overview", 17) +
-      "</span></div>" +
-      spending(rows) +
+      '<div class="overview-grid"><section class="panel spend-panel"><div class="panel-head"><h2>Spending breakdown</h2></div>' +
+      (canExcludeHousing
+        ? '<div class="spend-switch" role="group" aria-label="Spending chart scope"><button data-housing="include" aria-pressed="' +
+          !excludeHousing +
+          '">All spending</button><button data-housing="exclude" aria-pressed="' +
+          excludeHousing +
+          '">Without housing</button></div>'
+        : "") +
+      spending(rows, showingWithoutHousing) +
+      (month ? budgetSummary(s, range.from.slice(0, 7)) : "") +
       "</section>" +
       '<section class="panel recent-panel"><div class="panel-head"><h2>Recent activity</h2><button class="inline-link" data-action="activity">View all ' +
       icon("arrow", 14) +
@@ -273,12 +332,27 @@ export function mountOverview(container, ctx) {
       const charts = container.querySelector(".overview-grid");
       summary.querySelector(".metrics").before(charts);
       summary.after(container.querySelector(".hero"));
+    } else if (phone.matches && !firstRun) {
+      container
+        .querySelector(".overview-grid")
+        .after(container.querySelector(".hero"));
     }
+    container.append(reminder);
   }
   function categoryDetails(key) {
     const rows = currentRows.filter(
       (e) => e.kind === "expense" && e.category === key,
     );
+    const spent = currentRows
+      .filter(
+        (e) =>
+          e.kind === "expense" &&
+          (!showingWithoutHousing || e.category !== "housing"),
+      )
+      .reduce((n, e) => n + e.amountCents, 0);
+    const share = spent
+      ? (rows.reduce((n, e) => n + e.amountCents, 0) / spent) * 100
+      : 0;
     const merchants = new Map();
     for (const e of rows)
       merchants.set(e.label, (merchants.get(e.label) || 0) + e.amountCents);
@@ -288,6 +362,10 @@ export function mountOverview(container, ctx) {
       '<p class="detail-total">' +
       money(rows.reduce((sum, e) => sum + e.amountCents, 0)) +
       "</p><p>" +
+      share.toLocaleString("en-US", { maximumFractionDigits: 1 }) +
+      "% of " +
+      (showingWithoutHousing ? "non-housing spending" : "spending") +
+      " · " +
       rows.length +
       " " +
       (rows.length === 1 ? "expense" : "expenses") +
@@ -329,15 +407,37 @@ export function mountOverview(container, ctx) {
     import: importStatement,
     add: addEntry,
     plan: () => navigate("planner"),
+    budgets: () => navigate("planner", { tab: "budgets" }),
     activity: () =>
       navigate("activity", { from: currentRange.from, to: currentRange.to }),
     sample: exploreSample,
   };
   function click(e) {
     const b = e.target.closest(
-      "[data-action],[data-page],[data-unit],[data-edit],[data-category]",
+      "[data-action],[data-page],[data-unit],[data-edit],[data-category],[data-month],[data-housing]",
     );
     if (!b) return;
+    if (b.hasAttribute("data-month")) {
+      periodState.anchor = new Date(
+        currentRange.start.getFullYear(),
+        Number(b.dataset.month),
+        1,
+      );
+      periodState.unit = "month";
+      draw();
+      container
+        .querySelector("#summary-title")
+        ?.scrollIntoView({ block: "center" });
+      return;
+    }
+    if (b.hasAttribute("data-housing")) {
+      excludeHousing = b.dataset.housing === "exclude";
+      draw();
+      container
+        .querySelector('[data-housing="' + b.dataset.housing + '"]')
+        ?.focus({ preventScroll: true });
+      return;
+    }
     if (b.dataset.action) {
       actions[b.dataset.action]?.();
       return;
@@ -382,9 +482,13 @@ export function mountOverview(container, ctx) {
     attributes: true,
     attributeFilter: ["data-dashboard"],
   });
+  stopReminder = mountBackupReminder(reminder, ctx);
+  phone.addEventListener("change", draw);
   const unsub = client.subscribe(update);
   return () => {
     layoutObserver.disconnect();
+    phone.removeEventListener("change", draw);
+    stopReminder?.();
     container.removeEventListener("click", click);
     unsub?.();
   };

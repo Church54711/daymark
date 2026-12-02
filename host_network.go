@@ -2,7 +2,9 @@ package main
 
 import (
 	"net"
-	"slices"
+	"os"
+	"sort"
+	"strings"
 )
 
 func privateSyncIP(ip net.IP) bool {
@@ -30,8 +32,14 @@ func usableSyncNetwork(n net.IPNet) bool {
 	return bits == 32 && ones >= minPrefix && ones < 32
 }
 
-func privateInterfaces() []net.IPNet {
-	var nets []net.IPNet
+type syncAdapter struct {
+	Name         string
+	Network      net.IPNet
+	PointToPoint bool
+}
+
+func privateAdapters() []syncAdapter {
+	var adapters []syncAdapter
 	ifaces, _ := net.Interfaces()
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
@@ -46,26 +54,67 @@ func privateInterfaces() []net.IPNet {
 			if !usableSyncNetwork(*n) {
 				continue
 			}
-			nets = append(nets, *n)
+			adapters = append(adapters, syncAdapter{iface.Name, *n, iface.Flags&net.FlagPointToPoint != 0})
 		}
 	}
-	return nets
+	return adapters
 }
-func syncBindIPs(bind string, nets []net.IPNet) []string {
+func linkRank(a syncAdapter) int {
+	name := strings.ToLower(a.Name)
+	if a.Network.IP.To4()[0] == 100 {
+		return 4
+	}
+	if a.PointToPoint {
+		return 3
+	}
+	for _, part := range []string{"vpn", "virtual", "vethernet", "tailscale", "zerotier", "wireguard", "vmware", "hyper-v", "wsl", "tap-", "tun", "docker", "loopback", "bluetooth", "wifi direct", "wi-fi direct", "host-only"} {
+		if strings.Contains(name, part) {
+			return 3
+		}
+	}
+	if strings.Contains(name, "wi-fi") || strings.Contains(name, "wifi") || strings.Contains(name, "wireless") || strings.HasPrefix(name, "wlan") {
+		return 0
+	}
+	if strings.Contains(name, "ethernet") || strings.HasPrefix(name, "eth") {
+		return 1
+	}
+	return 2
+}
+func eligibleAdapters(bind string, adapters []syncAdapter) []syncAdapter {
 	requested := net.ParseIP(bind)
 	if requested.To4() == nil {
 		return nil
 	}
-	if requested.IsLoopback() {
-		return []string{requested.String()}
-	}
-	var ips []string
-	for _, n := range nets {
-		if usableSyncNetwork(n) && (requested.IsUnspecified() || n.IP.Equal(requested)) && !slices.Contains(ips, n.IP.String()) {
-			ips = append(ips, n.IP.String())
+	var eligible []syncAdapter
+	for _, a := range adapters {
+		if usableSyncNetwork(a.Network) && (requested.IsUnspecified() || a.Network.IP.Equal(requested)) {
+			eligible = append(eligible, a)
 		}
 	}
-	return ips
+	sort.SliceStable(eligible, func(i, j int) bool { return linkRank(eligible[i]) < linkRank(eligible[j]) })
+	seen := map[string]bool{}
+	result := eligible[:0]
+	for _, a := range eligible {
+		ip := a.Network.IP.String()
+		if !seen[ip] {
+			result = append(result, a)
+			seen[ip] = true
+		}
+	}
+	return result
+}
+func machineLocalName() string {
+	hostname, _ := os.Hostname()
+	label, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(hostname)), ".")
+	if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' || label == "localhost" {
+		return ""
+	}
+	for _, r := range label {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-') {
+			return ""
+		}
+	}
+	return label + ".local"
 }
 func samePrivateSubnet(local, peer net.IP, nets []net.IPNet) bool {
 	if local.To4() == nil || peer.To4() == nil {
@@ -88,7 +137,12 @@ func currentSyncPeer(local, peer net.IP) bool {
 	if local.To4() != nil && local.IsLoopback() {
 		return peer.To4() != nil && peer.IsLoopback()
 	}
-	return samePrivateSubnet(local, peer, privateInterfaces())
+	adapters := privateAdapters()
+	nets := make([]net.IPNet, 0, len(adapters))
+	for _, a := range adapters {
+		nets = append(nets, a.Network)
+	}
+	return samePrivateSubnet(local, peer, nets)
 }
 
 // Drop off-subnet connections before TLS, including requests received through

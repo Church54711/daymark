@@ -1,0 +1,72 @@
+.regular-slot {
+  margin: 8px 0 14px;
+}
+.regular-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 6px 9px;
+  font-size: 0.85rem;
+  color: var(--accent-text);
+  background: var(--panel);
+}
+.regular-trigger strong,
+.regular-state {
+  font-size: 0.78rem;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.regular-tools,
+.regular-item,
+.regular-item-actions {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+}
+.regular-tools {
+  margin: 0 0 14px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+}
+.regular-tools label {
+  display: grid;
+  gap: 4px;
+  font-size: 0.84rem;
+  color: var(--muted);
+}
+.regular-tools input {
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--panel);
+  padding: 7px;
+}
+.regular-item {
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+  flex-wrap: wrap;
+}
+.regular-item small,
+.regular-item strong {
+  display: block;
+}
+.regular-item small,
+.regular-help {
+  font-size: 0.83rem;
+  color: var(--muted);
+}
+.regular-item > div:first-child {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.regular-item-actions button {
+  min-height: 34px;
+}
+.regular-item .regular-state {
+  color: var(--accent-text);
+}

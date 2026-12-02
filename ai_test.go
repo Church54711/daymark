@@ -22,7 +22,7 @@ func TestAIProviderContracts(t *testing.T) {
 		t.Run(provider, func(t *testing.T) {
 			s := aiService{dir: t.TempDir()}
 			var received int
-			s.http = &http.Client{Transport: aiRoundTrip(func(r *http.Request) (*http.Response, error) {
+			mock := &http.Client{Transport: aiRoundTrip(func(r *http.Request) (*http.Response, error) {
 				received++
 				var body map[string]any
 				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -55,6 +55,11 @@ func TestAIProviderContracts(t *testing.T) {
 				}
 				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(result))}, nil
 			})}
+			if provider == "local" {
+				s.local = mock
+			} else {
+				s.cloud = mock
+			}
 			mux := http.NewServeMux()
 			mux.HandleFunc("/api/ai/config", s.config)
 			mux.HandleFunc("/api/ai/ask", s.ask)
@@ -96,6 +101,46 @@ func TestAILocalAllowlist(t *testing.T) {
 	}
 }
 
+func TestAIModelDiscoveryIsLocalAndKeyBound(t *testing.T) {
+	s := newAIService(t.TempDir())
+	if s.local.Transport.(*http.Transport).Proxy != nil || s.cloud.Transport.(*http.Transport).Proxy == nil {
+		t.Fatal("local and cloud proxy routing must differ")
+	}
+	var firstAuth, secondAuth string
+	models := func(seen *string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			*seen = r.Header.Get("Authorization")
+			if r.Method != "GET" || r.URL.Path != "/v1/models" || r.ContentLength > 0 {
+				t.Fatal("unexpected discovery request")
+			}
+			io.WriteString(w, `{"data":[{"id":"zulu"},{"id":"alpha"},{"id":"alpha"},{"id":""}]}`)
+		}))
+	}
+	a, b := models(&firstAuth), models(&secondAuth)
+	defer a.Close()
+	defer b.Close()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/ai/models", s.models)
+	mux.HandleFunc("/api/ai/config", s.config)
+	settings := httptest.NewServer(mux)
+	defer settings.Close()
+	hostCall(t, settings.Client(), "PUT", settings.URL+"/api/ai/config", "", mcpField{"provider": "local", "model": "alpha", "endpoint": a.URL, "apiKey": "fixture-local"}, 200)
+	result := hostCall(t, settings.Client(), "POST", settings.URL+"/api/ai/models", "", mcpField{"endpoint": a.URL + "/v1/"}, 200)
+	if firstAuth != "Bearer fixture-local" || len(result["models"].([]any)) != 2 || result["models"].([]any)[0] != "alpha" {
+		t.Fatal("model discovery did not normalize local records")
+	}
+	hostCall(t, settings.Client(), "POST", settings.URL+"/api/ai/models", "", mcpField{"endpoint": b.URL}, 200)
+	if secondAuth != "" {
+		t.Fatal("saved key crossed endpoints")
+	}
+	hostCall(t, settings.Client(), "POST", settings.URL+"/api/ai/models", "", mcpField{"endpoint": "https://example.invalid/v1"}, 400)
+	hostCall(t, settings.Client(), "POST", settings.URL+"/api/ai/models", "", mcpField{"endpoint": a.URL, "context": "ledger info"}, 400)
+	save := hostCall(t, settings.Client(), "PUT", settings.URL+"/api/ai/config", "", mcpField{"provider": "local", "model": "alpha", "endpoint": b.URL}, 200)
+	if save["profiles"].(map[string]any)["local"].(map[string]any)["hasKey"] != false {
+		t.Fatal("endpoint change retained the prior server key")
+	}
+}
+
 func TestMCPWireAndLedger(t *testing.T) {
 	f := testHost(t)
 	base := f.desk.URL
@@ -114,7 +159,10 @@ func TestMCPWireAndLedger(t *testing.T) {
 	if bytes.Contains(enc, []byte(grant["token"].(string))) {
 		t.Fatal("token exposed in MCP config")
 	}
-	m := mcpServer{dir: s.dir, client: f.desk.Client()}
+	if err := os.WriteFile(filepath.Join(s.dir, "runtime.json"), []byte(`{"origin":"`+base+`"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m := mcpServer{dir: s.dir}
 	call := func(name string, data any) json.RawMessage {
 		t.Helper()
 		args, _ := json.Marshal(data)
@@ -161,6 +209,35 @@ func TestMCPWireAndLedger(t *testing.T) {
 	replies := strings.Split(strings.TrimSpace(out.String()), "\n")
 	if len(replies) != 3 || !strings.Contains(replies[0], "2025-06-18") || !strings.Contains(replies[1], "save_entry") || !strings.Contains(replies[2], "total") {
 		t.Fatal("invalid MCP responses", replies)
+	}
+	// A legitimate host restart can assign a new port. Prove possession of
+	// the current grant before releasing the token to that TCP connection.
+	moved := httptest.NewUnstartedServer(f.h.handler(true))
+	f.h.desktopAddr = moved.Listener.Addr().String()
+	moved.Start()
+	defer moved.Close()
+	if err := os.WriteFile(filepath.Join(s.dir, "runtime.json"), []byte(`{"origin":"`+moved.URL+`"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	call("get_plan", mcpField{})
+	var disclosures int
+	impostor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" || r.URL.Path != "/api/agent/proof" {
+			disclosures++
+		}
+		w.Header().Set("X-Daymark-Proof", strings.Repeat("00", 32))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer impostor.Close()
+	if err := os.WriteFile(filepath.Join(s.dir, "runtime.json"), []byte(`{"origin":"`+impostor.URL+`"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.call("get_plan", nil); err == nil || disclosures != 0 {
+		t.Fatal("unverified endpoint received a credential or ledger call")
+	}
+	f.h.desktopAddr = f.desk.Listener.Addr().String()
+	if err := os.WriteFile(filepath.Join(s.dir, "runtime.json"), []byte(`{"origin":"`+base+`"}`), 0600); err != nil {
+		t.Fatal(err)
 	}
 	hostCall(t, f.desk.Client(), "POST", base+"/api/agent/revoke", f.h.session, nil, 200)
 	if _, err := m.call("get_plan", nil); err == nil {

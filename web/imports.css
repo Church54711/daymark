@@ -303,6 +303,37 @@
 .imp-done .imp-intro {
   margin-bottom: 0.55rem;
 }
+.imp-remember {
+  margin: .9rem 0 .25rem;
+  font-size: .83rem;
+}
+.imp-category-hint {
+  color: var(--imp-muted);
+  font-size: .75rem;
+}
+.imp-category-hint:empty { display: none }
+.imp-receipt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .65rem 1rem;
+  padding: .85rem 0 .15rem;
+  border-top: 1px solid var(--imp-line);
+}
+.imp-receipt-copy {
+  display: grid;
+  flex: 1 1 13rem;
+  min-width: 0;
+  gap: .18rem;
+  text-align: left;
+  overflow-wrap: anywhere;
+  font-size: .86rem;
+}
+.imp-receipt-copy small {
+  color: var(--imp-muted);
+  line-height: 1.4;
+}
 @media (max-width: 520px) {
   .imp-drop {
     padding: 1.5rem 0.65rem;

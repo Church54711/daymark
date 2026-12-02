@@ -62,6 +62,8 @@ export function sampleClient(platform) {
       years: 20,
       savingsStartDate: localDate(today),
       accountType: "401k",
+      monthlyLimits: { groceries: 40000, dining: 15000, coffee: 5000 },
+      recurringEntries: [],
     },
     planVersion: 1,
     platform,
@@ -71,8 +73,27 @@ export function sampleClient(platform) {
     demo: true,
     paired: false,
   };
+  let receiptEntries = [];
+  function snapshot() {
+    const cloned = structuredClone(state);
+    if (cloned.lastImport && !cloned.lastImport.undoRequested)
+      cloned.lastImport.eligible = receiptEntries.filter((id) =>
+        state.entries.some((e) => e.id === id && e.version === 1),
+      ).length;
+    return cloned;
+  }
+  function appendEntries(inputs) {
+    const existing = new Set(state.entries.map((e) => e.id));
+    const added = [];
+    for (const entry of inputs) {
+      if (existing.has(entry.id)) continue;
+      existing.add(entry.id);
+      state.entries.push({ ...entry, version: 1 });
+      added.push(entry.id);
+    }
+    return added;
+  }
   const listeners = new Set(),
-    snapshot = () => structuredClone(state),
     broadcast = () => listeners.forEach((fn) => fn(snapshot()));
   return {
     anchor,
@@ -93,17 +114,51 @@ export function sampleClient(platform) {
       broadcast();
       return saved;
     },
-    async importEntries(entries) {
-      const ids = new Set(state.entries.map((e) => e.id));
-      let count = 0;
-      for (const entry of entries) {
-        if (ids.has(entry.id)) continue;
-        ids.add(entry.id);
-        state.entries.push({ ...entry, version: 1 });
-        count++;
+    async importEntries(entries, options = {}) {
+      const added = appendEntries(entries);
+      if (added.length && options.name) {
+        receiptEntries = added;
+        state.lastImport = {
+          id: crypto.randomUUID(),
+          name: options.name,
+          count: added.length,
+          createdAt: new Date().toISOString(),
+          saved: added.length,
+          eligible: added.length,
+          queued: 0,
+          conflicts: 0,
+          undoQueued: 0,
+          undone: 0,
+          skipped: 0,
+          undoRequested: false,
+        };
       }
       broadcast();
-      return count;
+      return added.length;
+    },
+    async restoreEntries(entries) {
+      const added = appendEntries(entries).length;
+      broadcast();
+      return { added, restored: 0, skipped: entries.length - added };
+    },
+    async undoLastImport(id) {
+      if (state.lastImport?.id !== id || state.lastImport.undoRequested)
+        throw Error("This import has already changed.");
+      const ids = new Set(receiptEntries);
+      const removed = state.entries.filter(
+        (e) => ids.has(e.id) && e.version === 1,
+      );
+      const toRemove = new Set(removed.map((e) => e.id));
+      state.entries = state.entries.filter((e) => !toRemove.has(e.id));
+      const skipped = receiptEntries.length - removed.length;
+      Object.assign(state.lastImport, {
+        undoRequested: true,
+        undone: removed.length,
+        skipped,
+        eligible: 0,
+      });
+      broadcast();
+      return { removed: removed.length, skipped };
     },
     async deleteEntry(id) {
       state.entries = state.entries.filter((e) => e.id !== id);

@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {makeBackup,pairingLink,parsePairing,previewBackup,readBackup} from '../web/connections-data.js';
+import {backupDue,makeBackup,pairingLink,parsePairing,previewBackup,readBackup,transactionCSV} from '../web/connections-data.js';
 import qrCode from '../web/vendor/qrcode.js';
 
 const plan = {startingCents:-20, monthlyIncomeCents:100_000, monthlyExpenseCents:50_000,
@@ -53,4 +53,50 @@ test('validate the full backup before restoring any records',()=>{
   assert.throws(()=>readBackup(JSON.stringify({...backup,entries:[coffee,coffee]})),/same ID/);
   assert.throws(()=>readBackup(JSON.stringify({...backup,plan:{...plan,annualRate:150}})),/plan/);
   assert.throws(()=>readBackup(JSON.stringify({...backup,version:2})),/version/);
+});
+
+test('restore preview identifies deleted IDs and preserves new plan fields in older backups',()=>{
+  const old = readBackup(JSON.stringify(makeBackup({entries:[coffee],plan})));
+  const currentPlan={...plan,years:21,monthlyLimits:{coffee:12000},recurringEntries:[{
+    id:'tpl_1',kind:'expense',label:'Rent',category:'housing',amountCents:98000,day:1,startMonth:'2025-01',
+  }]};
+  const current={entries:[],plan:currentPlan,tombstones:{[coffee.id]:4}};
+  const diff=previewBackup(old,current);
+  assert.equal(diff.fresh.length,0);
+  assert.deepEqual(diff.deleted.map(e=>e.id),[coffee.id]);
+  assert.equal(diff.restorePlan.years,20);
+  assert.deepEqual(diff.restorePlan.monthlyLimits,currentPlan.monthlyLimits);
+  assert.deepEqual(diff.restorePlan.recurringEntries,currentPlan.recurringEntries);
+  const cleared=readBackup(JSON.stringify(makeBackup({entries:[],plan:{...plan,monthlyLimits:{},recurringEntries:[]}})));
+  assert.deepEqual(previewBackup(cleared,current).restorePlan.monthlyLimits,{});
+  assert.deepEqual(previewBackup(cleared,current).restorePlan.recurringEntries,[]);
+});
+
+test('invalid plan targets and schedules are rejected before any restored writes',()=>{
+  const base=makeBackup({entries:[],plan});
+  for(const extras of [{monthlyLimits:{income:50}}, {monthlyLimits:{coffee:-1}}, {monthlyLimits:{constructor:200}},
+    {monthlyLimits:null}, {recurringEntries:[{id:'repeat'}]}, {recurringEntries:[{id:'ok',day:32}]}]){
+    assert.throws(()=>readBackup(JSON.stringify({...base,plan:{...plan,...extras}})),/backup/);
+  }
+});
+
+test('CSV preserves cents and escapes CSV delimiters and spreadsheet formulas in all user text',()=>{
+  const income={...coffee,id:'second',kind:'income',amountCents:1205,label:'=1+1',category:'@test',note:'\n=6'};
+  const csv=transactionCSV({entries:[{...coffee,label:'Tea, "large"',note:'  +5'},income]});
+  assert.ok(csv.startsWith('\ufeffDate,Description,Category,Debit,Credit,Note\r\n'));
+  assert.ok(csv.includes('"Tea, ""large""","coffee",4.90,,"\'  +5"\r\n'));
+  assert.ok(csv.includes('"\'=1+1","\'@test",,12.05,"\'\n=6"'));
+});
+
+test('backup reminders require real records and respect confirmed saves and week-long snoozes',()=>{
+  const now=Date.parse('2025-05-01T12:00:00Z');
+  const ledger={workspaceId:'host-a',entries:[coffee],planVersion:0};
+  assert.equal(backupDue({...ledger,entries:[]},{},now),false);
+  assert.equal(backupDue({...ledger,workspaceId:null},{},now),false);
+  assert.equal(backupDue({...ledger,demo:true},{},now),false);
+  assert.equal(backupDue(ledger,{},now),true);
+  assert.equal(backupDue(ledger,{savedAt:'2025-04-02T12:00:00Z'},now),false);
+  assert.equal(backupDue(ledger,{savedAt:'2025-04-01T12:00:00Z'},now),true);
+  assert.equal(backupDue(ledger,{snoozedAt:'2025-04-25T12:00:00Z'},now),false);
+  assert.equal(backupDue(ledger,{snoozedAt:'2025-04-24T12:00:00Z'},now),true);
 });

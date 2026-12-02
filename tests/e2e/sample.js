@@ -29,8 +29,8 @@ export function sampleEntries(now = new Date()) {
   }));
 }
 
-export async function seedLedger(page, entries = sampleEntries()) {
-  await page.evaluate(async entries => {
+export async function seedLedger(page, entries = sampleEntries(), planOverrides = {}) {
+  await page.evaluate(async ({entries, planOverrides}) => {
     const { client } = await import('/client.js');
     for (const entry of entries) await client.saveEntry(entry);
     const { plan, planVersion } = client.snapshot();
@@ -38,8 +38,8 @@ export async function seedLedger(page, entries = sampleEntries()) {
       ...plan, startingCents: 480000, monthlyIncomeCents: 460000,
       monthlyExpenseCents: 325000, cutCents: 1200, cutFrequency: 'week',
       retirementCents: 1550000, contributionCents: 22500, matchCents: 10000,
-      annualRate: 5, years: 20
+      annualRate: 5, years: 20, ...planOverrides
     }, planVersion);
     await client.sync();
-  }, entries);
+  }, {entries, planOverrides});
 }

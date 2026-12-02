@@ -14,7 +14,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-
 	"sort"
 	"strings"
 	"time"
@@ -26,11 +25,12 @@ type mcpGrant struct {
 }
 
 func (g mcpGrant) valid() bool {
-	u, err := url.Parse(g.URL)
-	if err != nil || u.User != nil || u.Scheme != "http" || u.RawQuery != "" || u.Fragment != "" || strings.Trim(u.Path, "/") != "" || !net.ParseIP(u.Hostname()).IsLoopback() {
-		return false
-	}
-	return g.Token != "" && len(g.Token) < 1024 && !strings.ContainsAny(g.Token, "\r\n")
+	return validAgentOrigin(g.URL) && g.Token != "" && len(g.Token) < 1024 && !strings.ContainsAny(g.Token, "\r\n")
+}
+
+func validAgentOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	return err == nil && u.User == nil && u.Scheme == "http" && u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" && u.Path == "" && u.Port() != "" && net.ParseIP(u.Hostname()).IsLoopback()
 }
 
 func mcpGrantPath(dir string) string { return filepath.Join(dir, "agent-grant.bin") }
@@ -89,15 +89,12 @@ func runAgentMCP(args []string) error {
 	if *dir == "" {
 		return errors.New("Use the agent configuration from Daymark's Connections page.")
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	s := mcpServer{dir: *dir, client: &http.Client{Timeout: 20 * time.Second, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	s := mcpServer{dir: *dir}
 	return s.serve(os.Stdin, os.Stdout)
 }
 
 type mcpServer struct {
-	dir    string
-	client *http.Client
+	dir string
 }
 
 type mcpField = map[string]any
@@ -118,23 +115,41 @@ func mcpTools() []mcpField {
 	id := mcpField{"type": "string", "pattern": "^[A-Za-z0-9_-]{1,80}$"}
 	ver := mcpField{"type": "integer", "minimum": 0}
 	amount := mcpField{"type": "integer", "minimum": 0, "description": "Amount in US cents."}
-	entry := mcpObject(mcpField{"id": id, "kind": mcpField{"enum": []string{"income", "expense"}}, "label": str, "category": str, "amountCents": amount, "date": mcpField{"type": "string", "format": "date"}, "note": str}, "id", "kind", "label", "category", "amountCents", "date")
+	entry := mcpObject(mcpField{
+		"id": id, "kind": mcpField{"enum": []string{"income", "expense"}},
+		"label":       mcpField{"type": "string", "minLength": 1, "maxLength": 180},
+		"category":    mcpField{"type": "string", "minLength": 1, "maxLength": 80},
+		"amountCents": mcpField{"type": "integer", "minimum": 1, "maximum": maxMoney},
+		"date":        mcpField{"type": "string", "format": "date"}, "note": mcpField{"type": "string", "maxLength": 2000},
+	}, "id", "kind", "label", "category", "amountCents", "date")
 	planFields := mcpField{"annualRate": mcpField{"type": "number", "description": "Annual growth assumption, in percent."}, "years": mcpField{"type": "integer"}, "cutFrequency": mcpField{"enum": []string{"week", "month"}}}
 	planFields["savingsStartDate"] = str
 	planFields["accountType"] = mcpField{"enum": []string{"401k", "roth"}}
-	planKeys := []string{"annualRate", "years", "cutFrequency", "accountType"}
+	planFields["monthlyLimits"] = mcpField{
+		"type": "object", "maxProperties": 200,
+		"additionalProperties": mcpField{"type": "integer", "minimum": 1, "maximum": maxMoney},
+		"description":          "Monthly spending targets keyed by expense category. Values are US cents. A supplied map replaces all targets; {} clears targets. Omit to keep existing targets.",
+	}
+	template := mcpObject(mcpField{
+		"id":   mcpField{"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"},
+		"kind": mcpField{"enum": []string{"income", "expense"}}, "label": str, "category": str,
+		"amountCents": mcpField{"type": "integer", "minimum": 1, "maximum": maxMoney},
+		"day":         mcpField{"type": "integer", "minimum": 1, "maximum": 31},
+		"startMonth":  mcpField{"type": "string", "pattern": "^[1-9][0-9]{3}-(0[1-9]|1[0-2])$"},
+	}, "id", "kind", "label", "category", "amountCents", "day", "startMonth")
+	planFields["recurringEntries"] = mcpField{"type": "array", "items": template, "maxItems": 100,
+		"description": "Monthly reminders. Supplying this list replaces it; omitting it keeps existing reminders. Reminders do not create transactions."}
 	for _, k := range []string{"startingCents", "monthlyIncomeCents", "monthlyExpenseCents", "cutCents", "retirementCents", "contributionCents", "matchCents"} {
 		planFields[k] = amount
-		planKeys = append(planKeys, k)
 	}
 	planFields["startingCents"] = mcpField{"type": "integer", "description": "Starting US cents; may be negative."}
 	return []mcpField{
 		mcpTool("list_entries", "Read a page of entries, newest date first. Optional inclusive ISO dates and kind scope results. Reading does not change the ledger.", mcpObject(mcpField{"from": str, "to": str, "kind": mcpField{"enum": []string{"income", "expense"}}, "offset": ver, "limit": mcpField{"type": "integer", "minimum": 1, "maximum": 100}}), true, false),
 		mcpTool("spending_summary", "Read category expense totals and income for an inclusive date range, in US cents. Note that missing entries affect totals.", mcpObject(mcpField{"from": str, "to": str}), true, false),
 		mcpTool("get_plan", "Read the saved savings and retirement assumptions and their version.", mcpObject(mcpField{}), true, false),
-		mcpTool("save_entry", "Create or update one entry. Use a new unique ID and baseVersion 0 to add; use the last read version to update. Categories: housing, groceries, dining, coffee, shopping, transport, health, fun, bills, travel, other, income.", mcpObject(mcpField{"entry": entry, "baseVersion": ver}, "entry", "baseVersion"), false, false),
+		mcpTool("save_entry", "Create or update one entry. Use a new unique ID and baseVersion 0 to add, or the last read version to update. Use an existing category or a custom category name. Built-ins include housing, groceries, dining, coffee, shopping, transport, health, fun, bills, travel, other, and income.", mcpObject(mcpField{"entry": entry, "baseVersion": ver}, "entry", "baseVersion"), false, false),
 		mcpTool("delete_entry", "Delete one entry using the exact ID and version the user intends to remove.", mcpObject(mcpField{"id": id, "baseVersion": ver}, "id", "baseVersion"), false, true),
-		mcpTool("save_plan", "Replace the complete plan. Read get_plan first, preserve untouched fields, and pass the version you read.", mcpObject(mcpField{"plan": mcpObject(planFields, planKeys...), "baseVersion": ver}, "plan", "baseVersion"), false, false),
+		mcpTool("save_plan", "Update plan fields using the version from get_plan. Omit unchanged fields. When editing monthlyLimits or recurringEntries, include the complete updated map or list.", mcpObject(mcpField{"plan": mcpObject(planFields), "baseVersion": ver}, "plan", "baseVersion"), false, false),
 	}
 }
 
@@ -228,7 +243,11 @@ func (s *mcpServer) api(method, path string, body []byte) (json.RawMessage, erro
 	if err := aiReadPrivate(mcpGrantPath(s.dir), &grant); err != nil || !grant.valid() {
 		return nil, errors.New("Enable agent access in Daymark's Connections on this Windows account.")
 	}
-	req, err := http.NewRequestWithContext(context.Background(), method, strings.TrimRight(grant.URL, "/")+path, bytes.NewReader(body))
+	origin, err := activeAgentOrigin(s.dir)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(context.Background(), method, origin+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -236,8 +255,15 @@ func (s *mcpServer) api(method, path string, body []byte) (json.RawMessage, erro
 	if len(body) > 0 {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := s.client.Do(req)
+	transport := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return verifiedAgentConn(ctx, origin, grant.Token)
+	}}
+	client := http.Client{Transport: transport, Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
 	if err != nil {
+		if errors.Is(err, errAgentIdentity) {
+			return nil, errAgentIdentity
+		}
 		return nil, errors.New("Open Daymark on Windows to connect to the ledger.")
 	}
 	defer resp.Body.Close()
@@ -281,7 +307,7 @@ func (s *mcpServer) call(name string, args json.RawMessage) (json.RawMessage, er
 		}
 		if name == "save_plan" {
 			if len(a.Plan) == 0 {
-				return nil, errors.New("Provide the complete plan.")
+				return nil, errors.New("Provide the plan fields to update.")
 			}
 			return s.api("PUT", "/api/plan", args)
 		}

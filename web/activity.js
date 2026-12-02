@@ -1,3 +1,4 @@
+import { mountRegulars } from "./regulars.js";
 import { icon, cat, categories, categoryOptions, esc, entryRows, localDate, dateLabel, money } from "./ledger-ui.js";
 
 const pageSize = 40;
@@ -45,7 +46,7 @@ export function filterActivity(entries, { from = "", to = "", type = "", categor
 }
 
 export function mountActivity(container, {
-  client, editEntry, addEntry, importStatement, initialFilter = {}, periodState = {}
+  client, editEntry, addEntry, importStatement, openDialog, closeDialog, notify, initialFilter = {}, periodState = {}
 }) {
   initialFilter ||= {};
   periodState ||= {};
@@ -74,6 +75,7 @@ export function mountActivity(container, {
       </div>
       <div class="ac-when"></div>
     </div>
+    <div class="regular-slot"></div>
     <dl class="ac-summary" aria-label="Totals for matching entries"></dl>
     <section class="ac-ledger" aria-labelledby="activity-transactions-title">
       <header class="ac-ledger-head"><h2 id="activity-transactions-title">Transactions</h2><span class="ac-count" role="status"></span></header>
@@ -92,6 +94,7 @@ export function mountActivity(container, {
   const pagination = page.querySelector(".ac-pagination"), more = pagination.querySelector("button");
   const count = page.querySelector(".ac-count"), tools = page.querySelector(".ac-tools");
   categoryInput.value = category;
+  const stopRegulars = mountRegulars(page.querySelector(".regular-slot"),{client,openDialog,closeDialog,notify});
 
   function updateDateControls() {
     for (const btn of page.querySelectorAll("[data-mode]")) btn.setAttribute("aria-pressed", String(btn.dataset.mode === mode));
@@ -214,5 +217,5 @@ export function mountActivity(container, {
     if (mode === "year" && !when.contains(document.activeElement)) updateDateControls();
     drawList();
   });
-  return () => { active = false; unsubscribe?.(); };
+  return () => { active = false; stopRegulars(); unsubscribe?.(); };
 }

@@ -8,6 +8,14 @@ const validDate = date => {
 const bounded = (v, low, high) => Number.isSafeInteger(v) && v >= low && v <= high;
 const validString = (v, length) => typeof v === 'string' && [...v].length <= length;
 
+export function computerAddress(url) {
+  let endpoint;
+  try { endpoint = new URL(url); } catch { throw Error('Enter the HTTPS address shown on your computer.'); }
+  if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password || endpoint.search || endpoint.hash || endpoint.pathname !== '/') {
+    throw Error('Use the HTTPS address shown on your computer, including its port.');
+  }
+  return endpoint.origin;
+}
 export function parsePairing(input) {
   let data = input;
   if (typeof input === 'string') {
@@ -22,16 +30,12 @@ export function parsePairing(input) {
     } catch { throw Error('Paste the complete pairing link from Daymark on Windows.'); }
   }
   const {url, fingerprint, code} = data || {};
-  let endpoint;
-  try { endpoint = new URL(url); } catch { throw Error('Enter the HTTPS address shown on your computer.'); }
-  if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password || endpoint.search || endpoint.hash || endpoint.pathname !== '/') {
-    throw Error('Use the HTTPS address shown on your computer, including its port.');
-  }
+  const origin = computerAddress(url);
   const pin = typeof fingerprint === 'string' ? fingerprint.trim().replaceAll(':','').toLowerCase() : '';
   if (!/^[a-f0-9]{64}$/.test(pin)) throw Error('The computer fingerprint must contain all 64 hexadecimal characters.');
   const cleanCode = typeof code === 'string' ? code.trim() : '';
   if (!/^[A-Za-z0-9]{8}$/.test(cleanCode)) throw Error('The pairing code must contain eight letters or numbers.');
-  return {url:endpoint.origin, fingerprint:pin, code:cleanCode};
+  return {url:origin, fingerprint:pin, code:cleanCode};
 }
 
 export function pairingLink(input) {
@@ -54,8 +58,34 @@ function cleanPlan(plan) {
       (plan.savingsStartDate !== undefined && plan.savingsStartDate !== '' && !validDate(plan.savingsStartDate))) {
     throw Error('The savings plan in this backup is invalid.');
   }
-  return {...Object.fromEntries(moneyKeys.map(k=>[k,plan[k]])), cutFrequency:plan.cutFrequency,
+  const clean = {...Object.fromEntries(moneyKeys.map(k=>[k,plan[k]])), cutFrequency:plan.cutFrequency,
     annualRate:plan.annualRate, years:plan.years, accountType:plan.accountType ?? '401k', savingsStartDate:plan.savingsStartDate ?? ''};
+  if (Object.hasOwn(plan,'monthlyLimits')) {
+    const limits = plan.monthlyLimits;
+    if (!limits || typeof limits !== 'object' || Array.isArray(limits) || Object.keys(limits).length>200) throw Error('The backup contains invalid monthly targets.');
+    const pairs = Object.entries(limits).sort(([a],[b])=>a.localeCompare(b));
+    for (const [key,amount] of pairs) {
+      if (!validString(key,80) || !key.trim() || key.trim() !== key ||
+        ['income','__proto__','prototype','constructor'].includes(key) || !bounded(amount,1,maxCents)) throw Error('The backup contains an invalid monthly target.');
+    }
+    clean.monthlyLimits = Object.fromEntries(pairs);
+  }
+  if (Object.hasOwn(plan,'recurringEntries')) {
+    if (!Array.isArray(plan.recurringEntries) || plan.recurringEntries.length>100) throw Error('The backup contains invalid recurring entries.');
+    const seen = new Set();
+    clean.recurringEntries = plan.recurringEntries.map(template=>{
+      if (!template || typeof template.id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(template.id) || seen.has(template.id) ||
+        !['expense','income'].includes(template.kind) || !validString(template.label,180) || !template.label.trim() ||
+        !validString(template.category,80) || !template.category.trim() || !bounded(template.amountCents,1,maxCents) ||
+        !bounded(template.day,1,31) || typeof template.startMonth !== 'string' || !/^[1-9]\d{3}-(0[1-9]|1[0-2])$/.test(template.startMonth)) {
+        throw Error('The backup contains an invalid recurring entry.');
+      }
+      seen.add(template.id);
+      const {id,kind,label,category,amountCents,day,startMonth} = template;
+      return {id,kind,label:label.trim(),category:category.trim(),amountCents,day,startMonth};
+    });
+  }
+  return clean;
 }
 
 export function makeBackup(snapshot, createdAt = new Date()) {
@@ -76,9 +106,40 @@ export function readBackup(json) {
 
 export function previewBackup(backup, snapshot) {
   const seen = new Map(snapshot.entries.map(e=>[e.id,e]));
-  const fresh = backup.entries.filter(e=>!seen.has(e.id));
-  const existing = backup.entries.length - fresh.length;
+  const missing = backup.entries.filter(e=>!seen.has(e.id));
+  const fresh = [], deleted = [];
+  for (const e of missing) (Object.hasOwn(snapshot.tombstones || {},e.id) ? deleted : fresh).push(e);
+  const existing = backup.entries.length - missing.length;
   const changed = backup.entries.filter(e=>seen.has(e.id) &&
     JSON.stringify(cleanEntry(seen.get(e.id))) !== JSON.stringify(e)).length;
-  return {fresh,existing,changed,planDiffers:JSON.stringify(cleanPlan(snapshot.plan)) !== JSON.stringify(backup.plan)};
+  // Older backups predate targets and recurring entries. Keep those current
+  // fields unless the file explicitly supplied replacements, including {} / [].
+  const currentPlan = cleanPlan(snapshot.plan);
+  const restorePlan = cleanPlan({...currentPlan,...backup.plan});
+  return {fresh,deleted,existing,changed,restorePlan,planDiffers:JSON.stringify(currentPlan) !== JSON.stringify(restorePlan)};
+}
+
+export function transactionCSV(snapshot) {
+  function quoted(text) {
+    // Quotes escape delimiters; a leading apostrophe also neutralizes formulas,
+    // even when a spreadsheet trims whitespace before interpreting the cell.
+    let value = String(text);
+    if (/^[\s\u0000-\u001f\u007f-\u009f]*[=+@\-＝＋＠－]/u.test(value) || /^[\t\r\n]/u.test(value)) value = "'" + value;
+    return '"' + value.replaceAll('"','""') + '"';
+  }
+  const lines = ['Date,Description,Category,Debit,Credit,Note'];
+  for (const input of snapshot.entries) {
+    const e = cleanEntry(input);
+    const amount = (e.amountCents / 100).toFixed(2);
+    lines.push([e.date,quoted(e.label),quoted(e.category),e.kind === 'expense' ? amount : '',
+      e.kind === 'income' ? amount : '',quoted(e.note)].join(','));
+  }
+  return '\ufeff' + lines.join('\r\n') + '\r\n';
+}
+
+export function backupDue(snapshot,history,now=Date.now()) {
+  if (!snapshot.workspaceId || snapshot.demo || (!snapshot.entries.length && !snapshot.planVersion)) return false;
+  const day = 86_400_000;
+  const last = Date.parse(history?.savedAt), snoozed = Date.parse(history?.snoozedAt);
+  return !(last <= now && now-last < 30*day) && !(snoozed <= now && now-snoozed < 7*day);
 }

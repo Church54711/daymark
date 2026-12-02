@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {isDeepStrictEqual} from 'node:util';
 import { LedgerClient, RequestError } from '../web/client.js';
 
 class MemoryStore {
@@ -20,7 +21,7 @@ const sample = overrides => ({
   kind: 'expense', label: 'Milk tea', category: 'Food & drinks', date: '2026-11-23', amountCents: 625, ...overrides,
 });
 function fakeHost(hostId) {
-  return { hostId, entries: new Map(), tombstones: new Map(), plan: new LedgerClient().snapshot().plan, planVersion: 0 };
+  return { hostId, entries: new Map(), tombstones: new Map(), mutations:new Map(),undoTombstones:new Map(),plan: new LedgerClient().snapshot().plan, planVersion: 0 };
 }
 function harness() {
   const store = new MemoryStore();
@@ -40,16 +41,17 @@ function harness() {
     const h = hosts[native.fingerprint];
     if (path === '/api/state') return structuredClone({
       hostId: h.hostId, plan: h.plan, planVersion: h.planVersion, entries: [...h.entries.values()],
+      tombstones:Object.fromEntries(h.tombstones),undoTombstones:Object.fromEntries(h.undoTombstones),supportsRecovery:!controls.legacy,
     });
     if (path === '/api/import') {
       (controls.batchSizes ||= []).push(body.entries.length);
       if (controls.legacy) throw new RequestError(403,{error:'Desktop-only operation'});
       assert.ok(new TextEncoder().encode(JSON.stringify(body)).length <= 65536);
       const receipts = [];
-      for (const entry of body.entries) {
+      for (const [i,entry] of body.entries.entries()) {
         try {
-          const reply = await send('PUT','/api/entries/'+entry.id,{entry,baseVersion:0});
-          receipts.push({id:entry.id,status:200,version:reply.version});
+          const reply = await send('PUT','/api/entries/'+entry.id,{entry,baseVersion:0,mutationId:body.mutationIds?.[i]});
+          receipts.push({id:entry.id,status:200,...reply});
         } catch (error) {
           if (error.status !== 409) throw error;
           receipts.push({id:entry.id,status:409,...error.data});
@@ -62,17 +64,21 @@ function harness() {
       if (body.baseVersion !== h.planVersion) throw new RequestError(409, { error: 'newer plan', version: h.planVersion });
       h.plan = structuredClone(body.plan); return { version: ++h.planVersion };
     }
-    assert.match(path, /^\/api\/entries\//);
+    assert.match(path, /^\/api\/(entries|restore)\//);
     const id = path.split('/').pop(), entry = h.entries.get(id);
     const tombstone = h.tombstones.get(id);
     let version = entry?.version || tombstone || 0;
-    if (version === body.baseVersion + 1 &&
-        (method === 'PUT' ? entry && JSON.stringify({ ...body.entry, version }) === JSON.stringify(entry) : tombstone))
-      return { version };
-    if (tombstone || version !== body.baseVersion) throw new RequestError(409, { error: 'newer entry', version, deleted: !!tombstone });
+    const matched=!!body.mutationId && body.mutationId===h.mutations.get(id);
+    if (version === body.baseVersion + 1 && (!body.undoOf || matched) &&
+        (method === 'PUT' ? entry && isDeepStrictEqual({ ...body.entry, version },entry) : tombstone))
+      return { version, existing:!!body.mutationId && !matched };
+    if (!!tombstone!==path.startsWith('/api/restore/') || version !== body.baseVersion ||
+      ((body.undoOf || body.restoreOf) && (body.undoOf || body.restoreOf)!==h.mutations.get(id))) throw new RequestError(409, { error: 'newer entry', version, deleted: !!tombstone });
     version++;
-    if (method === 'PUT') h.entries.set(id, { ...body.entry, version });
+    h.mutations.set(id,body.mutationId);h.undoTombstones.delete(id);
+    if (method === 'PUT') {h.entries.set(id, { ...body.entry, version });h.tombstones.delete(id);}
     else { h.entries.delete(id); h.tombstones.set(id, version); }
+    if (body.undoOf) h.undoTombstones.set(id,{version,mutationId:body.mutationId});
     if (controls.dropReply) { controls.dropReply = false; throw new RequestError(0, { error: 'connection reset' }); }
     return { version };
   };
@@ -265,4 +271,93 @@ test('mixed batch receipts persist successes while independently resolving a tom
   const state=c.snapshot();
   assert.equal(state.pending,2);assert.equal(state.conflicts.length,2);assert.equal(state.status,'conflict');
   assert.equal(h.hosts[h.a].entries.get('new-row').version,1);assert.ok(!h.hosts[h.a].entries.has(a.id));
+});
+
+test('backup restore handles a locally queued delete, preserves ID and local edits, and replays a lost receipt', async () => {
+  const h=harness(),c=h.create();await c.init();await c.pair({fingerprint:h.a});
+  const one=await c.saveEntry(sample()), two=await c.saveEntry(sample({label:'Bus'}));await c.sync();
+  await c.deleteEntry(one.id,one.version);
+  assert.deepEqual(c.snapshot().tombstones,{[one.id]:2});
+  assert.deepEqual(await c.restoreEntries([one,two]),{added:0,restored:1,skipped:1});
+  assert.deepEqual(await c.restoreEntries([one,two]),{added:0,restored:0,skipped:2});
+  h.controls.dropReply=true;await c.sync();
+  const next=h.create();await next.init();await next.sync();
+  assert.equal(next.snapshot().pending,0);assert.equal(next.snapshot().conflicts.length,0);
+  assert.equal(h.hosts[h.a].entries.get(one.id).version,3);
+  await h.send('DELETE','/api/entries/'+two.id,{baseVersion:1});
+  await next.sync();
+  assert.equal(next.snapshot().tombstones[two.id],2);
+  assert.deepEqual(await next.restoreEntries([one,two]),{added:0,restored:1,skipped:1});
+  h.controls.dropReply=true;await next.sync();await next.sync();
+  assert.equal(h.hosts[h.a].entries.get(two.id).version,3);
+  assert.deepEqual(await next.restoreEntries([one,two]),{added:0,restored:0,skipped:2});
+});
+
+test('statement receipts distinguish queued from saved and durable undo can be retried then reimported', async () => {
+  const h=harness(),c=h.create();await c.init();await c.pair({fingerprint:h.a});
+  const rows=[sample({id:'stmt-a'}), sample({id:'stmt-b'})];
+  assert.equal(await c.importEntries(rows,{name:'January.csv'}),2);
+  assert.equal(c.snapshot().lastImport.queued,2);
+  await c.sync();assert.equal(c.snapshot().lastImport.saved,2);assert.equal(c.snapshot().lastImport.eligible,2);
+  const reopened=h.create();await reopened.init();
+  assert.equal(reopened.snapshot().lastImport.name,'January.csv');
+  h.controls.offline=true;
+  const id=reopened.snapshot().lastImport.id;
+  assert.deepEqual(await reopened.undoLastImport(id),{removed:2,skipped:0});
+  assert.equal(reopened.snapshot().lastImport.undoQueued,2);assert.equal(reopened.snapshot().lastImport.undone,0);
+  assert.deepEqual(await reopened.undoLastImport(id),{removed:0,skipped:0});
+  h.controls.offline=false;h.controls.dropReply=true;
+  await reopened.sync();await reopened.sync();
+  assert.equal(reopened.snapshot().lastImport.undone,2);assert.equal(reopened.snapshot().entries.length,0);
+  assert.equal(await reopened.importEntries(rows,{name:'January.csv'}),2);
+  await reopened.sync();assert.equal(reopened.snapshot().lastImport.saved,2);
+  assert.equal(h.hosts[h.a].entries.get('stmt-a').version,3);
+  assert.equal(await reopened.importEntries(rows,{name:'January.csv'}),0);
+});
+
+test('undo preserves edits and deletes by other devices, and identical preexisting transactions never become undo-owned', async () => {
+  const h=harness(),c=h.create();await c.init();await c.pair({fingerprint:h.a});
+  const a=sample({id:'remote-edited'}), b=sample({id:'remote-deleted'}), copy=sample({id:'identical'}), local=sample({id:'unedited'});
+  const canonical={...copy,note:''};
+  await h.send('PUT','/api/entries/'+copy.id,{entry:canonical,baseVersion:0,mutationId:'other-owner'});
+  await c.importEntries([a,b,copy,local],{name:'Mixed.csv'});await c.sync();
+  assert.equal(c.snapshot().lastImport.saved,3);assert.equal(c.snapshot().lastImport.skipped,1);
+  await h.send('PUT','/api/entries/'+a.id,{entry:{...a,label:'Updated elsewhere'},baseVersion:1});
+  await h.send('DELETE','/api/entries/'+b.id,{baseVersion:1,mutationId:'separate-delete'});
+  await c.undoLastImport(c.snapshot().lastImport.id);await c.sync();
+  const result=c.snapshot().lastImport;
+  assert.equal(result.undone,1);assert.equal(result.skipped,3);assert.equal(c.snapshot().conflicts.length,0);
+  assert.equal(h.hosts[h.a].entries.get(a.id).label,'Updated elsewhere');
+  assert.ok(h.hosts[h.a].entries.has(copy.id));
+  assert.equal(await c.importEntries([a,b,copy,local],{name:'Mixed.csv'}),1);
+  await c.sync();assert.ok(!h.hosts[h.a].entries.has(b.id));
+});
+
+test('undo issued before the original import receipt cannot delete preexisting or competing data on first sync', async () => {
+  const h=harness(),c=h.create();await c.init();
+  const rows=[sample({id:'queued-owned'}),sample({id:'queued-other'}),sample({id:'queued-conflict'})];
+  await c.importEntries(rows,{name:'First.csv'});
+  await c.undoLastImport(c.snapshot().lastImport.id);
+  const next=h.create();await next.init();
+  assert.equal(next.snapshot().lastImport.undoQueued,3);
+  h.hosts[h.a].entries.set('queued-other',{...rows[1],note:'',version:1});
+  h.hosts[h.a].entries.set('queued-conflict',{...rows[2],label:'Different',note:'',version:1});
+  await next.pair({fingerprint:h.a});
+  assert.equal(next.snapshot().lastImport.undone,1);assert.equal(next.snapshot().lastImport.skipped,2);
+  assert.equal(next.snapshot().pending,0);assert.equal(next.snapshot().conflicts.length,0);
+  assert.deepEqual([...h.hosts[h.a].entries.keys()].sort(),['queued-conflict','queued-other']);
+});
+
+test('partial plan saves retain targets and recurring templates across offline edits and explicit clearing', async () => {
+  const h=harness(),c=h.create();await c.init();await c.pair({fingerprint:h.a});
+  const rule={id:'rent',kind:'expense',label:'Rent',category:'housing',amountCents:50000,day:1,startMonth:'2026-12'};
+  await c.savePlan({monthlyLimits:{coffee:1000},recurringEntries:[rule]},0);
+  await c.savePlan({years:30},1);
+  const next=h.create();await next.init();
+  assert.deepEqual(next.snapshot().plan.monthlyLimits,{coffee:1000});assert.deepEqual(next.snapshot().plan.recurringEntries,[rule]);
+  await next.sync();assert.deepEqual(h.hosts[h.a].plan.monthlyLimits,{coffee:1000});
+  await assert.rejects(next.savePlan({monthlyLimits:{income:4000}},2),/targets/);
+  await assert.rejects(next.savePlan({recurringEntries:[{...rule,day:32}]},2),/recurring/);
+  await next.savePlan({monthlyLimits:{},recurringEntries:[]},2);await next.sync();
+  assert.deepEqual(h.hosts[h.a].plan.monthlyLimits,{});assert.deepEqual(h.hosts[h.a].plan.recurringEntries,[]);
 });

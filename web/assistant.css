@@ -311,11 +311,18 @@
   font-size: 1rem;
 }
 .ai-answer [data-answer-text] {
-  white-space: pre-wrap;
   line-height: 1.65;
   overflow-wrap: anywhere;
   font-size: 0.95rem;
 }
+.ai-answer [data-answer-text] :is(p, ol, ul, h4) { margin: 0 0 .75em; }
+.ai-answer [data-answer-text] :is(ol, ul) { padding-left: 1.5em; }
+.ai-answer [data-answer-text] li + li { margin-top: .24em; }
+.ai-answer [data-answer-text] :last-child { margin-bottom: 0; }
+.ai-find-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.ai-find-row small { flex: 1 1 130px; }
+.ai-cut-choice { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; font-size: .83rem; margin-top: 14px; color: #435c47; }
+.ai-cut-choice select { border: 1px solid #bdccb8; border-radius: 8px; background: #fff; color: #244835; max-width: 100%; padding: 7px 9px; }
 .ai-status,
 .ai-error {
   font-size: 0.84rem;

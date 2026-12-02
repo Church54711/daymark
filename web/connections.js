@@ -1,4 +1,4 @@
-import {makeBackup, pairingLink, parsePairing, previewBackup, readBackup} from './connections-data.js';
+import {backupDue, computerAddress, makeBackup, pairingLink, parsePairing, previewBackup, readBackup, transactionCSV} from './connections-data.js';
 
 const icons = {
   devices: '<rect x="2" y="4" width="15" height="12" rx="2"/><path d="M5 20h8m-4-4v4"/><rect x="15" y="10" width="7" height="11" rx="1.5"/>',
@@ -47,7 +47,7 @@ function button(text, handler, style = '') {
   const b = el('button','cx-btn ' + style,text);
   b.type = 'button';
   b.addEventListener('click',async()=>{
-    const target = b.closest('.cx-panel, .cx-card, .cx-hero, .cx-section') || b.parentElement;
+    const target = b.closest('.cx-panel, .cx-card, .cx-hero, .cx-section, .cx-reminder') || b.parentElement;
     target?.querySelector(':scope > .cx-error')?.remove();
     b.disabled = true;
     b.setAttribute('aria-busy','true');
@@ -84,6 +84,93 @@ function dateText(raw, withTime = false) {
 }
 const plural = (count, unit) => count + ' ' + unit + (count === 1 ? '' : 's');
 
+const backupMemory = new Map();
+const historyKey = id => 'daymark.backup.v1.' + id;
+function backupHistory(id) {
+  if (!id) return {};
+  if (backupMemory.has(id)) return backupMemory.get(id);
+  try {
+    const text = localStorage.getItem(historyKey(id));
+    if (text) return JSON.parse(text) || {};
+  } catch { /* Storage can be disabled in a browser profile. */ }
+  return {};
+}
+function updateBackupHistory(id,patch) {
+  if (!id) return;
+  const next = {...backupHistory(id),...patch};
+  try { localStorage.setItem(historyKey(id),JSON.stringify(next)); backupMemory.delete(id); }
+  catch { backupMemory.set(id,next); }
+  window.dispatchEvent(new CustomEvent('daymark-backup-history',{detail:id}));
+}
+async function exportLedger(ctx,format='json') {
+  const {client,notify,openDialog,closeDialog} = ctx;
+  const snapshot = client.snapshot();
+  const isBackup = format === 'json';
+  const text = isBackup ? JSON.stringify(makeBackup(snapshot),null,2) : transactionCSV(snapshot);
+  const filename = 'Daymark-' + (isBackup ? 'backup-' : 'transactions-') + new Date().toISOString().slice(0,10) + '.' + format;
+  const mimeType = isBackup ? 'application/json' : 'text/csv';
+  const saved = () => {
+    if (isBackup) updateBackupHistory(snapshot.workspaceId,{savedAt:new Date().toISOString(),snoozedAt:null});
+    notify?.(isBackup ? 'Backup saved.' : 'Transaction CSV saved.');
+  };
+  if (snapshot.platform === 'android') {
+    const result = await client.request('POST','/native/export',{filename,mimeType,text});
+    if (!result?.saved) throw Error('Android did not confirm that the file was saved.');
+    saved();
+    return;
+  }
+  const blob = new Blob([text],{type:mimeType});
+  if (typeof window.showSaveFilePicker === 'function') {
+    let handle;
+    try {
+      handle = await window.showSaveFilePicker({suggestedName:filename,types:[{
+        description:isBackup?'Daymark ledger backup':'Transaction CSV',accept:{[mimeType]:['.'+format]},
+      }]});
+    } catch (err) {
+      if (err.name === 'AbortError') return;
+      if (err.name !== 'SecurityError') throw err;
+    }
+    if (handle) {
+      const writer = await handle.createWritable();
+      try { await writer.write(blob); await writer.close(); }
+      catch (error) { await writer.abort().catch(()=>{}); throw error; }
+      saved(); return;
+    }
+  }
+  const url = URL.createObjectURL(blob);
+  const a = el('a'); a.href = url; a.download = filename;
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),30_000);
+  if (!isBackup) { notify?.('CSV download started.'); return; }
+  // The download API cannot report cancellation or a failed disk write.
+  openDialog('Did the backup save?',group('cx-panel',para('Check your downloads for ' + filename + '. Confirm once you can see the saved file.'),
+    actions(button('Not yet',closeDialog),button('I saved the backup',()=>{saved();closeDialog();},'cx-primary'))));
+}
+
+export function mountBackupReminder(container,ctx) {
+  if (ctx.isDemo) {container.hidden=true; container.replaceChildren(); return ()=>{};}
+  const strip = el('aside','cx-reminder');
+  strip.setAttribute('aria-label','Ledger backup reminder');
+  strip.append(icon('archive'));
+  const title = el('strong',null,'Keep a backup of your ledger');
+  const detail = para('');
+  const save = button('Back up now',()=>exportLedger(ctx),'cx-primary');
+  const dismiss = button('Remind me in a week',()=>updateBackupHistory(ctx.client.snapshot().workspaceId,{snoozedAt:new Date().toISOString()}),'cx-subtle');
+  strip.append(group('cx-reminder-copy',title,detail),actions(save,dismiss));
+  container.replaceChildren(strip);
+  function paint(state=ctx.client.snapshot()) {
+    const history=backupHistory(state.workspaceId);
+    container.hidden = !backupDue(state,history);
+    detail.textContent=history.savedAt ? 'Last backup on this device was ' + dateText(history.savedAt) + '.' : 'Save a copy of your entries and plan to a file you control.';
+  }
+  const refresh=()=>paint();
+  const unsub=ctx.client.subscribe(paint);
+  window.addEventListener('daymark-backup-history',refresh);
+  window.addEventListener('storage',refresh);
+  paint();
+  return ()=>{unsub?.();window.removeEventListener('daymark-backup-history',refresh);window.removeEventListener('storage',refresh);};
+}
+
 export function mountConnections(container, {client,notify,openDialog,closeDialog,isDemo=false}) {
   let active = true;
   let devices = [];
@@ -117,7 +204,7 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
   const syncTitle = el('h2');
   const syncBody = para('');
   const syncMeta = el('p','cx-meta');
-  const syncBtn = button('Sync now',async()=>{await client.sync();});
+  const syncBtn = button(android?'Sync now':'Refresh ledger',async()=>{await client.sync();});
   const pairBtn = button(android?'Connect to Windows':'Enable phone sync',()=> {
     if (android) return mobilePair();
     if (network?.running) return windowsPair();
@@ -134,7 +221,8 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
       await client.unpair(); closeDialog(); toast('Phone unpaired.');
     },true);
   },'cx-subtle');
-  const heroCopy = group('cx-hero-copy',status,syncTitle,syncBody,actions(pairBtn,syncBtn,unlinkBtn),syncMeta);
+  const addressBtn = button('Update computer address',()=>mobileAddress(),'cx-subtle');
+  const heroCopy = group('cx-hero-copy',status,syncTitle,syncBody,actions(pairBtn,syncBtn,addressBtn,unlinkBtn),syncMeta);
   const path = group('cx-device-path',icon('desktop'),el('span','cx-dotted-path'),icon('phone'));
   path.setAttribute('aria-hidden','true');
   hero.append(heroCopy,path);
@@ -198,7 +286,24 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
   }
   if (!android && !demo) agentsCard.append(grantStatus,actions(setupBtn,revokeAgent));
 
-  const backups = section('Backup & restore','archive','Save a portable JSON copy of your transactions and plan. The file contains your financial details in plain text.');
+  const backups = section('Backup & restore','archive','A JSON backup includes your entries and plan. A CSV contains transactions for a spreadsheet. Both files contain financial details in plain text.');
+  const lastBackup = el('p','cx-meta');
+  const restoreNote = el('p','cx-restore-status');
+  restoreNote.setAttribute('role','status');
+  let receipt;
+  function paintBackupStatus(current=client.snapshot()) {
+    const history = backupHistory(current.workspaceId);
+    lastBackup.textContent = history.savedAt ? 'Last backup on this device was ' + dateText(history.savedAt,true) + '.' : 'No saved backup recorded on this device.';
+    if (!receipt || receipt.scope !== current.workspaceId) {restoreNote.hidden=true; return;}
+    restoreNote.hidden=false;
+    const summary=[receipt.rows || !receipt.plan ? plural(receipt.rows,'transaction') : '',receipt.plan?'your savings plan':''].filter(Boolean).join(' and ');
+    let confirmation = 'Saved on this device and waiting for Windows to confirm.';
+    if (receipt.confirmed || (current.status==='synced' && current.pending===0 && !current.conflicts.length)) {
+      receipt.confirmed = true; confirmation='Confirmed on Windows.';
+    } else if (!current.paired) confirmation = android ? 'Saved locally. Pair this phone to sync.' : 'Saved locally. Reopen Daymark to sync with Windows.';
+    else if (current.conflicts.length) confirmation = 'Saved locally. Review sync conflicts below before Windows can confirm all changes.';
+    restoreNote.textContent='Saved '+summary+' from the backup. '+confirmation;
+  }
   const picker = el('input','cx-file');
   picker.type = 'file';
   picker.accept = 'application/json,.json';
@@ -213,39 +318,33 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
       if (active) reviewRestore(backup);
     } catch(e) { inlineError(backups,e.message); }
   });
-  async function exportBackup() {
-    const text = JSON.stringify(makeBackup(client.snapshot()),null,2);
-    const filename = 'Daymark-backup-' + new Date().toISOString().slice(0,10) + '.json';
-    if (android) await request('POST','/native/export',{filename,mimeType:'application/json',text});
-    else {
-      const url = URL.createObjectURL(new Blob([text],{type:'application/json'}));
-      const a = el('a'); a.href = url; a.download = filename;
-      document.body.append(a); a.click(); a.remove();
-      setTimeout(()=>URL.revokeObjectURL(url),30_000);
-    }
-    toast('Backup exported.');
-  }
   function reviewRestore(backup) {
     const original = client.snapshot();
-    const {fresh,existing,changed,planDiffers} = previewBackup(backup,original);
+    const {fresh,deleted,existing,changed,restorePlan,planDiffers} = previewBackup(backup,original);
+    const missing = [...fresh,...deleted];
     const planBox = el('input'); planBox.type='checkbox';
     const planLabel = el('label','cx-option');
     planLabel.append(planBox,'Replace my current savings plan with the backup’s plan');
     planLabel.hidden = !planDiffers;
-    const detail = para(plural(fresh.length,'new transaction') + ' to add. ' + plural(existing,'existing transaction') + ' will be skipped.' + (changed ? ' Your ledger keeps its version of ' + plural(changed,'edited transaction') + '.' : ''));
+    const detail = para(plural(fresh.length,'new transaction') + ' to add. ' + (deleted.length ? plural(deleted.length,'deleted transaction')+' to restore. ' : '') + plural(existing,'existing transaction') + ' will be skipped.' + (changed ? ' Your ledger keeps its version of ' + plural(changed,'edited transaction') + '.' : ''));
     const submit = button('Restore backup',async()=>{
       let added = 0;
       try {
-        if (fresh.length) added = await client.importEntries(fresh);
-        if (planBox.checked) await client.savePlan(backup.plan,original.planVersion);
-      } catch (err) { throw Error(plural(added,'transaction') + ' restored so far. You can retry this backup. ' + (err?.message || '')); }
-      closeDialog(); toast(plural(added,'transaction') + ' restored.' + (planBox.checked ? ' Savings plan restored.' : ''));
+        if (missing.length) {
+          const result=await client.restoreEntries(missing);
+          added=result.added+result.restored;
+        }
+        if (planBox.checked) await client.savePlan(restorePlan,original.planVersion);
+      } catch (err) { throw Error(plural(added,'transaction') + ' saved locally so far. You can retry this backup. ' + (err?.message || '')); }
+      receipt={scope:original.workspaceId,rows:added,plan:planBox.checked};
+      closeDialog(); paintBackupStatus(); toast(restoreNote.textContent);
     },'cx-primary');
-    submit.disabled = !fresh.length;
-    planBox.addEventListener('change',()=>{submit.disabled = !fresh.length && !planBox.checked;});
+    submit.disabled = !missing.length;
+    planBox.addEventListener('change',()=>{submit.disabled = !missing.length && !planBox.checked;});
     dialog('Review backup',panel(detail,planLabel,actions(button('Cancel',closeDialog),submit)));
   }
-  if (!demo) backups.append(picker,actions(button('Export backup',exportBackup),button('Restore backup',()=>picker.click(),'cx-subtle')));
+  const saveContext={client,notify:toast,openDialog:dialog,closeDialog};
+  if (!demo) backups.append(lastBackup,picker,actions(button('Export backup',()=>exportLedger(saveContext)),button('Restore backup',()=>picker.click(),'cx-subtle'),button('Export transactions CSV',()=>exportLedger(saveContext,'csv'),'cx-subtle')),restoreNote);
   const conflicts = el('section','cx-card cx-conflicts');
   function compareConflict(c) {
     const heads = c.kind === 'plan' ? ['Plan on this device','Plan on Windows'] : ['This device','Windows ledger'];
@@ -259,6 +358,14 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
         ['Retirement account',obj.accountType === 'roth' ? 'Roth IRA' : '401(k)'],['Retirement balance',money(obj.retirementCents)],
         ['Monthly contribution',money(obj.contributionCents)],['Monthly match',money(obj.matchCents)],['Annual growth',obj.annualRate + '%'],['Years',obj.years],
       ] : [['Name',obj.label],['Kind',obj.kind],['Amount',money(obj.amountCents)],['Date',obj.date],['Category',obj.category],['Note',obj.note]];
+      if (c.kind==='plan') {
+        const limits=Object.entries(obj.monthlyLimits || {});
+        if (!limits.length) fields.push(['Monthly targets','None']);
+        for (const [category,cents] of limits) fields.push(['Monthly target · '+category,money(cents)]);
+        const templates=obj.recurringEntries || [];
+        if (!templates.length) fields.push(['Monthly repeats','None']);
+        for (const t of templates) fields.push(['Monthly repeat · '+t.label,money(t.amountCents)+' · '+t.kind+' · '+t.category+' · day '+t.day+' from '+t.startMonth]);
+      }
       for (const [k,v] of fields) if (v !== '' && v != null) dl.append(el('dt',null,k),el('dd',null,String(v)));
       return dl;
     }
@@ -282,17 +389,18 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
     const labels = {loading:'Opening ledger',local:'On this device',syncing:'Syncing',synced:'Up to date',offline:'Offline',conflict:'Review needed',locked:'Reconnect',error:'Needs attention'};
     status.textContent = demo ? 'Sample ledger' : (labels[stateName] || 'On this device');
     status.dataset.state = stateName;
-    syncTitle.textContent = demo ? 'Explore with sample data' : android ? (paired ? 'Connected to Windows' : 'This phone’s ledger') : 'Your Windows ledger';
+    syncTitle.textContent = demo ? 'Explore with sample data' : android ? (paired ? 'Paired with Windows' : 'This phone’s ledger') : 'Your Windows ledger';
     syncBody.textContent = demo ? 'Switch to your own ledger to pair devices, enable agents, or manage backups.' : android
       ? (paired ? 'Changes sync when this phone can reach Daymark on your computer.' : 'Track spending on this phone, or pair with Daymark on Windows to share one ledger.')
       : network?.running ? 'Phone sync is on. Paired phones can reach this computer over the same Wi-Fi.'
-      : network?.enabled ? 'Phone sync could not start. Check the network connection and try again.'
+      : network?.enabled ? 'Phone sync is enabled and waiting for a usable network connection on this computer.'
       : 'Your records stay on this computer. Enable phone sync to share this ledger with your Android phone over the same Wi-Fi.';
-    syncMeta.textContent = demo ? '' : [pending ? plural(pending,'change') + ' waiting to sync' : '', lastSync ? 'Last synced ' + dateText(lastSync,true) : '', error || ''].filter(Boolean).join(' · ');
+    syncMeta.textContent = demo ? '' : [pending ? plural(pending,'change') + ' waiting to sync' : '', lastSync ? (android?'Last synced ':'Last checked ') + dateText(lastSync,true) : '', error || ''].filter(Boolean).join(' · ');
     syncMeta.hidden = !syncMeta.textContent;
     pairBtn.hidden = demo || (android && paired);
     syncBtn.hidden = demo || (android && !paired);
     unlinkBtn.hidden = demo || !android || !paired;
+    addressBtn.hidden = demo || !android || !paired;
     if (!android) {
       pairBtn.textContent = network?.running ? 'Pair an Android device' : network?.enabled ? 'Restart phone sync' : 'Enable phone sync';
       disableSync.hidden = !network?.enabled;
@@ -302,6 +410,7 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
     devicesCard.hidden = android || demo;
     const changed = JSON.stringify(snapshot.conflicts || []);
     if (changed !== conflictKey) { paintConflicts(snapshot.conflicts || []); conflictKey = changed; }
+    if (!demo) paintBackupStatus(snapshot);
   }
   async function loadNetwork() {
     const state = await request('GET','/api/sync');
@@ -329,10 +438,12 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
     const credential = await request('GET','/api/pair');
     if (!active) return;
     const {default:qrCode} = await import('./vendor/qrcode.js');
-    const addresses = Array.from(new Set([credential.url,...(credential.urls || [])]));
+    const addresses = Array.from(new Set([credential.url,...(credential.urls || []),...(credential.addresses || []).map(a=>a.url)].filter(Boolean)));
+    const names = new Map((credential.addresses || []).map(a=>[a.url,a.name]));
     const select = el('select','cx-input');
     for (const address of addresses) {
-      const option = el('option',null,address); option.value = address; select.append(option);
+      const name=names.get(address);
+      const option = el('option',null,name ? name+' · '+address : address); option.value = address; select.append(option);
     }
     const qr = el('img','cx-qr'); qr.alt = 'One-time Android pairing QR code';
     const expires = para('');
@@ -352,9 +463,11 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
     const address = field('Computer address',select);
     const code = textInput(); code.readOnly = true; code.value = credential.code;
     const pin = readout(credential.fingerprint); pin.rows = 2;
-    manual.append(address,field('One-time code',code),field('Computer fingerprint',pin));
+    if (addresses.length===1) manual.append(address);
+    manual.append(field('One-time code',code),field('Computer fingerprint',pin));
     const refresh = button('Generate a new code',windowsPair,'cx-subtle');
-    const title = panel(para('On your phone, scan this QR with your camera, then confirm the connection in Daymark. You can also paste the pairing link into Connections on Android.'),group('cx-pair-display',qr,group('cx-pair-hints',el('strong',null,'Pair over Wi-Fi'),para('Connect both devices to the same network. If Windows asks, allow Daymark on your private network.'),expires)),actions(copyButton,refresh),manual);
+    const networkChoice = addresses.length>1 ? group('cx-adapter-choice',address,para('Choose the Wi-Fi or Ethernet network your phone can reach. The QR code and pairing link update together.')) : null;
+    const title = panel(para('On your phone, scan this QR with your camera, then confirm the connection in Daymark. You can also paste the pairing link into Connections on Android.'),networkChoice,group('cx-pair-display',qr,group('cx-pair-hints',el('strong',null,'Pair over Wi-Fi'),para('Connect both devices to the same network. If Windows asks, allow Daymark on your private network.'),expires)),actions(copyButton,refresh),manual);
     dialog('Pair an Android device',title);
     const updateExpiry = () => {
       if (!active || !title.isConnected || title.closest('dialog')?.open === false) return;
@@ -395,6 +508,37 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
     },'cx-primary');
     dialog('Connect to Windows',panel(para('In Daymark on your computer, open Connections and choose Pair an Android device. Copy the one-time link here.'),field('Pairing link',paste),manual,actions(connect)));
   }
+  async function mobileAddress(initial) {
+    const previous = await request('GET','/native/status');
+    if (!active) return;
+    if (!previous?.paired) return mobilePair(initial);
+    const pin = String(previous.fingerprint || '').toLowerCase().replaceAll(':','');
+    function review(details) {
+      if (details.fingerprint !== pin) {
+        dialog('This is a different computer',panel(para('Its fingerprint differs from your paired computer. Your current pairing and any waiting edits are safe. Use the address or QR code from the computer holding this ledger.'),
+          actions(button('Close',closeDialog))));
+        return;
+      }
+      const count = client.snapshot().pending;
+      const waiting = count ? ' Your ' + plural(count,'waiting change') + ' will stay with this ledger.' : '';
+      confirm('Update computer address?', 'Daymark will verify ' + details.url + ' with this computer’s saved fingerprint before changing the connection.' + waiting, 'Update address',async()=>{
+        await request('POST','/native/reconnect',details);
+        closeDialog();
+        toast('Computer address verified and updated.');
+        await client.sync();
+      });
+    }
+    if (initial) { review(parsePairing(initial)); return; }
+    const address=textInput('https://192.168.1.10:47832');
+    address.inputMode='url';
+    dialog('Update computer address',panel(para('If Windows moved to a new address, copy it from the pairing screen on that computer. You can also paste its pairing link here. The old address can be offline.'),
+      para('Your saved computer address is '+previous.url+'.'),
+      field('New computer address',address), actions(button('Verify address',()=>{
+        const text=address.value.trim();
+        const details=text.startsWith('daymark:') || text.startsWith('{') ? parsePairing(text) : {url:computerAddress(text),fingerprint:pin};
+        review(details);
+      },'cx-primary'))));
+  }
   let displayedIntent = '';
   const checkIntent = async() => {
     if (!android || demo || !active) return;
@@ -405,7 +549,7 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
       if (value === displayedIntent) return;
       displayedIntent = value;
       if (client.snapshot().paired) {
-        toast('Unpair this phone before connecting it to another computer.');
+        await mobileAddress(info);
         return;
       }
       await mobilePair(info);
@@ -430,6 +574,10 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
     }).catch(err=>{ if (active) inlineError(slot,'Optional bank connections could not open. ' + err.message); });
   }
   window.addEventListener('daymark-pair-intent',checkIntent);
+  const refreshBackup=()=>paintBackupStatus();
+  window.addEventListener('daymark-backup-history',refreshBackup);
+  window.addEventListener('storage',refreshBackup);
   checkIntent();
-  return () => {active = false; unsubscribe?.(); stopPlaid?.(); window.removeEventListener('daymark-pair-intent',checkIntent);};
+  return () => {active = false; unsubscribe?.(); stopPlaid?.(); window.removeEventListener('daymark-pair-intent',checkIntent);
+    window.removeEventListener('daymark-backup-history',refreshBackup);window.removeEventListener('storage',refreshBackup);};
 }

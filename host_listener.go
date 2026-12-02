@@ -11,8 +11,8 @@ import (
 	"time"
 )
 
-// No mobile socket is allocated until its owner enables sync. An unspecified
-// bind selects eligible interface addresses individually, never a wildcard.
+// Opt-in sync binds each eligible address independently. The monitor reads the
+// OS interface table without sending discovery traffic or opening a wildcard.
 type deviceListener struct {
 	mu        sync.Mutex
 	store     *ledgerStore
@@ -20,62 +20,53 @@ type deviceListener struct {
 	port      int
 	handler   http.Handler
 	cert      tls.Certificate
-	server    *http.Server
-	origins   []string
+	active    map[string]*http.Server
+	origins   []pairAddress
 	boundPort int
 	lastErr   string
+	stopWatch chan struct{}
+	// Injected by tests to simulate adapter and DHCP transitions on loopback.
+	interfaces func() []syncAdapter
+	listen     func(string, string) (net.Listener, error)
+	pollEvery  time.Duration
+}
+type pairAddress struct {
+	URL  string `json:"url"`
+	Name string `json:"name"`
+	IP   string `json:"-"`
+}
+type deviceDiscovery struct {
+	HostLabel string   `json:"hostLabel"`
+	Addresses []string `json:"addresses"`
 }
 
 func newHostHTTP(handler http.Handler) *http.Server {
 	return &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 45 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 32 << 10}
 }
-func (s *deviceListener) addresses() ([]string, int) {
+func (s *deviceListener) addresses() ([]pairAddress, int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Clone(s.origins), s.boundPort
 }
+func discoveryFor(addrs []pairAddress) deviceDiscovery {
+	ips := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		ips = append(ips, a.IP)
+	}
+	return deviceDiscovery{machineLocalName(), ips}
+}
+func (s *deviceListener) discovery() deviceDiscovery {
+	origins, _ := s.addresses()
+	return discoveryFor(origins)
+}
 func (s *deviceListener) status() map[string]any {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.store.mu.Lock()
-	enabled := s.store.data.SyncEnabled
-	s.store.mu.Unlock()
-	return map[string]any{"enabled": enabled, "running": s.server != nil, "error": s.lastErr}
-}
-
-func (s *deviceListener) openSockets() ([]net.Listener, error) {
-	binds := syncBindIPs(s.bind, privateInterfaces())
-	if len(binds) == 0 {
-		return nil, errors.New("Connect this PC to a private IPv4 network before enabling phone sync.")
-	}
-	port := s.port
-	var sockets []net.Listener
-	for _, addr := range binds {
-		ln, err := net.Listen("tcp4", net.JoinHostPort(addr, strconv.Itoa(port)))
-		if err != nil {
-			continue
-		}
-		sockets = append(sockets, ln)
-		if port == 0 {
-			port = ln.Addr().(*net.TCPAddr).Port
-		}
-	}
-	if len(sockets) == 0 {
-		return nil, errors.New("Phone sync could not open its port. Close the other program using it and try again.")
-	}
-	return sockets, nil
+	return map[string]any{"enabled": s.stopWatch != nil, "running": len(s.active) > 0, "error": s.lastErr}
 }
 func (s *deviceListener) set(enabled bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var sockets []net.Listener
-	if enabled && s.server == nil {
-		var err error
-		if sockets, err = s.openSockets(); err != nil {
-			s.lastErr = err.Error()
-			return err
-		}
-	}
 	s.store.mu.Lock()
 	d := s.store.data
 	var err error
@@ -85,43 +76,119 @@ func (s *deviceListener) set(enabled bool) error {
 	}
 	s.store.mu.Unlock()
 	if err != nil {
-		for _, ln := range sockets {
-			ln.Close()
-		}
 		return errors.New("Could not save the phone sync preference.")
 	}
-	s.lastErr = ""
 	if !enabled {
 		s.closeLocked()
 		return nil
 	}
-	if len(sockets) > 0 {
-		server := newHostHTTP(s.handler)
-		s.server = server
-		s.boundPort = sockets[0].Addr().(*net.TCPAddr).Port
-		cfg := &tls.Config{Certificates: []tls.Certificate{s.cert}, MinVersion: tls.VersionTLS12}
-		for _, ln := range sockets {
-			s.origins = append(s.origins, "https://"+ln.Addr().String())
-			go s.serve(server, tls.NewListener(privatePeerListener{ln}, cfg))
-		}
+	if s.stopWatch == nil {
+		s.stopWatch = make(chan struct{})
+		s.active = make(map[string]*http.Server)
+		s.boundPort = s.port
+		go s.watch(s.stopWatch)
 	}
+	s.refreshLocked()
 	return nil
 }
-func (s *deviceListener) serve(server *http.Server, ln net.Listener) {
-	err := server.Serve(ln)
+func (s *deviceListener) watch(stop chan struct{}) {
+	period := s.pollEvery
+	if period <= 0 {
+		period = 5 * time.Second
+	}
+	t := time.NewTicker(period)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+			s.mu.Lock()
+			if s.stopWatch == stop {
+				s.refreshLocked()
+			}
+			s.mu.Unlock()
+		}
+	}
+}
+
+// Keep each surviving connection alive while removing departed interfaces and
+// attempting the new ones. A temporary failure is retried on the next refresh.
+func (s *deviceListener) refreshLocked() {
+	var candidates []syncAdapter
+	if ip := net.ParseIP(s.bind); ip.To4() != nil && ip.IsLoopback() {
+		candidates = []syncAdapter{{Name: "Loopback", Network: net.IPNet{IP: ip, Mask: net.CIDRMask(8, 32)}}}
+	} else {
+		get := s.interfaces
+		if get == nil {
+			get = privateAdapters
+		}
+		candidates = eligibleAdapters(s.bind, get())
+	}
+	wanted := make(map[string]bool, len(candidates))
+	for _, a := range candidates {
+		wanted[a.Network.IP.String()] = true
+	}
+	for ip, server := range s.active {
+		if !wanted[ip] {
+			delete(s.active, ip)
+			_ = server.Close()
+		}
+	}
+	s.origins = nil
+	listen := s.listen
+	if listen == nil {
+		listen = net.Listen
+	}
+	for _, a := range candidates {
+		ip := a.Network.IP.String()
+		if s.active[ip] == nil {
+			ln, err := listen("tcp4", net.JoinHostPort(ip, strconv.Itoa(s.boundPort)))
+			if err != nil {
+				continue
+			}
+			if s.boundPort == 0 {
+				s.boundPort = ln.Addr().(*net.TCPAddr).Port
+			}
+			server := newHostHTTP(s.handler)
+			s.active[ip] = server
+			cfg := &tls.Config{Certificates: []tls.Certificate{s.cert}, MinVersion: tls.VersionTLS12}
+			go s.serve(ip, server, tls.NewListener(privatePeerListener{ln}, cfg))
+		}
+		s.origins = append(s.origins, pairAddress{"https://" + net.JoinHostPort(ip, strconv.Itoa(s.boundPort)), a.Name, ip})
+	}
+	s.lastErr = ""
+	if len(s.origins) == 0 {
+		if len(candidates) == 0 {
+			s.lastErr = "Waiting for a private IPv4 network. Phone sync will reconnect automatically."
+		} else {
+			s.lastErr = "Waiting for the phone sync port. Close the other program using it and Daymark will retry."
+		}
+	}
+}
+func (s *deviceListener) serve(ip string, server *http.Server, ln net.Listener) {
+	_ = server.Serve(ln)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.server == server && !errors.Is(err, http.ErrServerClosed) {
-		s.closeLocked()
-		s.lastErr = "Phone sync stopped. Enable it again to reconnect."
+	if s.active[ip] == server {
+		delete(s.active, ip)
+		s.origins = slices.DeleteFunc(s.origins, func(a pairAddress) bool { return a.IP == ip })
+		if len(s.active) == 0 {
+			s.lastErr = "Waiting for the network. Phone sync will reconnect automatically."
+		}
 	}
 }
 func (s *deviceListener) closeLocked() {
-	if s.server != nil {
-		_ = s.server.Close()
-		s.server = nil
-		s.origins = nil
-		s.boundPort = 0
+	if s.stopWatch != nil {
+		close(s.stopWatch)
+		s.stopWatch = nil
 	}
+	for _, server := range s.active {
+		_ = server.Close()
+	}
+	s.active = nil
+	s.origins = nil
+	s.boundPort = 0
+	s.lastErr = ""
 }
 func (s *deviceListener) close() { s.mu.Lock(); defer s.mu.Unlock(); s.closeLocked() }

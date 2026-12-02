@@ -94,27 +94,37 @@ export function localDate(day = new Date()) {
 }
 export const dateLabel = (iso, opts = { month: "short", day: "numeric" }) =>
   new Date(iso + "T12:00:00").toLocaleDateString("en-US", opts);
-export const categoryOptions = (selected, includeIncome = false) =>
-  (selected && !Object.hasOwn(categories, selected)
-    ? '<option selected value="' +
-      esc(selected) +
-      '">' +
-      esc(selected) +
-      "</option>"
-    : "") +
-  Object.entries(categories)
-    .filter(([k]) => includeIncome || k !== "income")
+export function expenseCategoryKeys(entries = [], plan = {}) {
+  const keys = new Set(
+    Object.keys(categories).filter((key) => key !== "income"),
+  );
+  for (const row of [...entries, ...(plan?.recurringEntries || [])]) {
+    if (row.kind === "expense" && row.category) keys.add(row.category);
+  }
+  for (const key of Object.keys(plan?.monthlyLimits || {})) keys.add(key);
+  return [...keys];
+}
+export function categoryOptions(
+  selected,
+  includeIncome = false,
+  customKeys = [],
+) {
+  const keys = new Set([...Object.keys(categories), ...customKeys]);
+  if (selected) keys.add(selected);
+  return [...keys]
+    .filter((key) => includeIncome || key !== "income")
     .map(
-      ([k, [v]]) =>
+      (key) =>
         '<option value="' +
-        k +
+        esc(key) +
         '" ' +
-        (k === selected ? "selected" : "") +
+        (key === selected ? "selected" : "") +
         ">" +
-        esc(v) +
+        esc(cat(key)[0]) +
         "</option>",
     )
     .join("");
+}
 export function bucket(entries) {
   const groups = new Map();
   for (const e of entries.filter((e) => e.kind === "expense"))

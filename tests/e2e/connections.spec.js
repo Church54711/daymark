@@ -2,6 +2,9 @@ import { test, expect, ledgerState, capture } from './host.js';
 import { readFile } from 'node:fs/promises';
 
 test('agent access is opt-in, inspectable and revocable; backups restore new rows only', async ({page, host})=>{
+  await page.addInitScript(() => {
+    Object.defineProperty(window, 'showSaveFilePicker', { value: undefined, configurable: true });
+  });
   await page.goto(host.url);
   await expect.poll(()=>page.evaluate(async()=>(await import('/client.js')).client.snapshot().status)).toBe('synced');
   await page.getByRole('navigation',{name:'Main navigation'}).getByRole('link',{name:'Connections'}).click();
@@ -30,17 +33,35 @@ test('agent access is opt-in, inspectable and revocable; backups restore new row
   await expect(page.getByRole('dialog')).toBeHidden();
   expect(await page.evaluate(async token=>(await fetch('/api/state',{headers:{Authorization:'Bearer '+token}})).status,stored)).toBe(401);
 
+  await page.evaluate(async () => {
+    const {client} = await import('/client.js');
+    await client.saveEntry({id:'cx-backup-test',kind:'expense',label:'Weekend tea',category:'coffee',amountCents:250,date:'2025-06-12'});
+    await client.sync();
+  });
   const downloaded = page.waitForEvent('download');
   await btn('Export backup').click();
   const download = await downloaded;
   const backup = JSON.parse(await readFile(await download.path(),'utf8'));
   expect(backup.format).toBe('daymark-ledger');
-  backup.entries = [{id:'cx-backup-test',kind:'expense',label:'Weekend tea',category:'coffee',amountCents:250,date:'2025-06-12'}];
+  await btn('I saved the backup').click();
+  expect(backup.entries.map(row=>row.id)).toEqual(['cx-backup-test']);
   const file = {name:'daymark-test.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(backup))};
   await page.locator('input[type=file].cx-file').setInputFiles(file);
-  await expect(page.getByRole('dialog')).toContainText('1 new transaction to add');
+  await expect(page.getByRole('dialog')).toContainText('1 existing transaction will be skipped');
+  await expect(page.getByRole('dialog').getByRole('button',{name:'Restore backup',exact:true})).toBeDisabled();
+  await btn('Close dialog').click();
+  await page.evaluate(async () => {
+    const { client } = await import('/client.js');
+    const entry = client.snapshot().entries.find(row => row.id === 'cx-backup-test');
+    await client.deleteEntry(entry.id, entry.version);
+    await client.sync();
+  });
+  await expect.poll(async () => (await ledgerState(page)).entries.length).toBe(0);
+  await page.locator('input[type=file].cx-file').setInputFiles(file);
+  await expect(page.getByRole('dialog')).toContainText('1 deleted transaction to restore');
   await page.getByRole('dialog').getByRole('button',{name:'Restore backup',exact:true}).click();
-  await expect.poll(async()=>(await ledgerState(page)).entries.map(e=>e.id)).toEqual(['cx-backup-test']);
+  await expect.poll(async () => (await ledgerState(page)).entries.map(item => [item.label,item.amountCents])).toEqual([['Weekend tea',250]]);
+  await page.reload();
   await page.locator('input[type=file].cx-file').setInputFiles(file);
   await expect(page.getByRole('dialog')).toContainText('1 existing transaction will be skipped');
   await expect(page.getByRole('dialog').getByRole('button',{name:'Restore backup',exact:true})).toBeDisabled();

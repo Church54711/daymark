@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -50,7 +52,11 @@ func readHostJSON(w http.ResponseWriter, r *http.Request, target any) bool {
 		hostError(w, 415, "Send a JSON request with Content-Type application/json.")
 		return false
 	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	limit := int64(64 << 10)
+	if r.URL.Path == "/api/plan" {
+		limit = 512 << 10
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	dec.DisallowUnknownFields()
 	err := dec.Decode(target)
 	if err == nil && dec.Decode(new(any)) != io.EOF {
@@ -110,6 +116,10 @@ func (h *financeHost) handler(desktop bool) http.Handler {
 			h.redeem(w, r)
 			return
 		}
+		if desktop && path == "/api/agent/proof" && r.Method == "GET" {
+			h.agentProof(w, r)
+			return
+		}
 		bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if !ok {
 			bearer = ""
@@ -121,11 +131,18 @@ func (h *financeHost) handler(desktop bool) http.Handler {
 		}
 		switch {
 		case path == "/api/state" && r.Method == "GET":
-			h.state(w)
+			h.state(w, role == "device")
+		case path == "/api/device-info" && role == "device" && r.Method == "GET":
+			h.store.mu.Lock()
+			id := h.store.data.HostID
+			h.store.mu.Unlock()
+			sendJSON(w, 200, map[string]any{"hostId": id, "discovery": h.syncService.discovery()})
 		case path == "/api/import" && r.Method == "POST":
 			h.importEntries(w, r)
 		case strings.HasPrefix(path, "/api/entries/") && (r.Method == "PUT" || r.Method == "DELETE"):
-			h.changeEntry(w, r, strings.TrimPrefix(path, "/api/entries/"))
+			h.changeEntry(w, r, strings.TrimPrefix(path, "/api/entries/"), false)
+		case strings.HasPrefix(path, "/api/restore/") && r.Method == "PUT":
+			h.changeEntry(w, r, strings.TrimPrefix(path, "/api/restore/"), true)
 		case path == "/api/plan" && r.Method == "PUT":
 			h.changePlan(w, r)
 		case role != "desktop":
@@ -191,14 +208,21 @@ func (h *financeHost) role(token string, desktop bool) string {
 	return ""
 }
 
-func (h *financeHost) state(w http.ResponseWriter) {
+func (h *financeHost) state(w http.ResponseWriter, device bool) {
 	h.store.mu.Lock()
 	d := h.store.data
 	h.store.mu.Unlock()
 	entries := make([]ledgerEntry, 0, len(d.Entries))
-	for _, rec := range d.Entries {
+	tombstones := map[string]int64{}
+	undoTombstones := map[string]any{}
+	for id, rec := range d.Entries {
 		if rec.Entry != nil {
 			entries = append(entries, *rec.Entry)
+		} else {
+			tombstones[id] = rec.Version
+			if rec.UndoDeletion {
+				undoTombstones[id] = map[string]any{"version": rec.Version, "mutationId": rec.MutationID}
+			}
 		}
 	}
 	sort.Slice(entries, func(i, j int) bool {
@@ -207,7 +231,12 @@ func (h *financeHost) state(w http.ResponseWriter) {
 		}
 		return entries[i].Date > entries[j].Date
 	})
-	sendJSON(w, 200, map[string]any{"hostId": d.HostID, "entries": entries, "plan": d.Plan, "planVersion": d.PlanVersion})
+	result := map[string]any{"hostId": d.HostID, "entries": entries, "plan": d.Plan, "planVersion": d.PlanVersion, "tombstones": tombstones, "supportsRecovery": true}
+	result["undoTombstones"] = undoTombstones
+	if device {
+		result["discovery"] = h.syncService.discovery()
+	}
+	sendJSON(w, 200, result)
 }
 
 func versionResponse(w http.ResponseWriter, v int64) {
@@ -220,20 +249,27 @@ func saveFailure(w http.ResponseWriter) {
 	hostError(w, 500, "Windows could not save the change. Check free space and access to the app data folder, then retry.")
 }
 
-func (h *financeHost) changeEntry(w http.ResponseWriter, r *http.Request, id string) {
+func (h *financeHost) changeEntry(w http.ResponseWriter, r *http.Request, id string, restore bool) {
 	if !validRecordID.MatchString(id) {
 		hostError(w, 400, "Invalid entry ID.")
 		return
 	}
 	var in struct {
-		Entry *ledgerEntry `json:"entry"`
-		Base  *int64       `json:"baseVersion"`
+		Entry      *ledgerEntry `json:"entry"`
+		Base       *int64       `json:"baseVersion"`
+		MutationID string       `json:"mutationId,omitempty"`
+		UndoOf     string       `json:"undoOf,omitempty"`
+		RestoreOf  string       `json:"restoreOf,omitempty"`
 	}
 	if !readHostJSON(w, r, &in) {
 		return
 	}
 	if in.Base == nil || *in.Base < 0 {
 		hostError(w, 400, "Supply a nonnegative baseVersion.")
+		return
+	}
+	if (restore && *in.Base == 0) || (in.MutationID != "" && !validRecordID.MatchString(in.MutationID)) || (in.UndoOf != "" && (r.Method != "DELETE" || in.MutationID == "" || !validRecordID.MatchString(in.UndoOf))) || (in.RestoreOf != "" && (!restore || !validRecordID.MatchString(in.RestoreOf))) {
+		hostError(w, 400, "Supply a valid mutation ID and the expected deleted version when restoring.")
 		return
 	}
 	if r.Method == "PUT" {
@@ -257,10 +293,19 @@ func (h *financeHost) changeEntry(w http.ResponseWriter, r *http.Request, id str
 	}
 	retry := exists && *in.Base == rec.Version-1 && ((in.Entry == nil && rec.Entry == nil) || (in.Entry != nil && rec.Entry != nil && *in.Entry == *rec.Entry))
 	if retry {
+		if in.MutationID != "" && rec.MutationID != in.MutationID {
+			if in.UndoOf != "" {
+				versionConflict(w, rec.Version, rec.Entry == nil)
+				return
+			}
+			sendJSON(w, 200, map[string]any{"version": rec.Version, "existing": true})
+			return
+		}
 		versionResponse(w, rec.Version)
 		return
 	}
-	if *in.Base != rec.Version || (exists && rec.Entry == nil) {
+	isDeleted := exists && rec.Entry == nil
+	if *in.Base != rec.Version || restore != isDeleted || (in.UndoOf != "" && rec.MutationID != in.UndoOf) || (in.RestoreOf != "" && rec.MutationID != in.RestoreOf) {
 		versionConflict(w, rec.Version, exists && rec.Entry == nil)
 		return
 	}
@@ -273,7 +318,7 @@ func (h *financeHost) changeEntry(w http.ResponseWriter, r *http.Request, id str
 		in.Entry.Version = v
 	}
 	d.Entries = maps.Clone(d.Entries)
-	d.Entries[id] = entryRecord{Entry: in.Entry, Version: v}
+	d.Entries[id] = entryRecord{Entry: in.Entry, Version: v, MutationID: in.MutationID, UndoDeletion: in.UndoOf != ""}
 	if err := h.store.save(d); err != nil {
 		saveFailure(w)
 		return
@@ -283,24 +328,41 @@ func (h *financeHost) changeEntry(w http.ResponseWriter, r *http.Request, id str
 
 func (h *financeHost) changePlan(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Plan *savingsPlan `json:"plan"`
-		Base *int64       `json:"baseVersion"`
+		Plan json.RawMessage `json:"plan"`
+		Base *int64          `json:"baseVersion"`
 	}
 	if !readHostJSON(w, r, &in) {
 		return
 	}
-	if in.Base == nil || *in.Base < 0 || in.Plan == nil {
+	if in.Base == nil || *in.Base < 0 || len(in.Plan) == 0 || in.Plan[0] != '{' {
 		hostError(w, 400, "Supply the plan and its nonnegative baseVersion.")
-		return
-	}
-	if err := in.Plan.validate(); err != nil {
-		hostError(w, 400, err.Error())
 		return
 	}
 	h.store.mu.Lock()
 	defer h.store.mu.Unlock()
 	d := h.store.data
-	if d.PlanVersion > 0 && *in.Base == d.PlanVersion-1 && *in.Plan == d.Plan {
+	// An earlier client may know only the forecasting fields. Decode into a
+	// copy so omitted fields survive, and replace supplied collections in full.
+	// Fresh map/slice storage keeps failed writes from changing the live ledger.
+	next := d.Plan
+	next.MonthlyLimits, next.RecurringEntries = nil, nil
+	decoder := json.NewDecoder(bytes.NewReader(in.Plan))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&next); err != nil {
+		hostError(w, 400, "The plan contains invalid fields or JSON.")
+		return
+	}
+	if next.MonthlyLimits == nil {
+		next.MonthlyLimits = d.Plan.MonthlyLimits
+	}
+	if next.RecurringEntries == nil {
+		next.RecurringEntries = d.Plan.RecurringEntries
+	}
+	if err := next.validate(); err != nil {
+		hostError(w, 400, err.Error())
+		return
+	}
+	if d.PlanVersion > 0 && *in.Base == d.PlanVersion-1 && reflect.DeepEqual(next, d.Plan) {
 		versionResponse(w, d.PlanVersion)
 		return
 	}
@@ -308,7 +370,7 @@ func (h *financeHost) changePlan(w http.ResponseWriter, r *http.Request) {
 		versionConflict(w, d.PlanVersion, false)
 		return
 	}
-	d.Plan = *in.Plan
+	d.Plan = next
 	d.PlanVersion++
 	if err := h.store.save(d); err != nil {
 		saveFailure(w)
@@ -328,10 +390,18 @@ func localTLSHost(r *http.Request) bool {
 }
 
 func (h *financeHost) pair(w http.ResponseWriter) {
-	urls, _ := h.syncService.addresses()
-	if len(urls) == 0 {
-		hostError(w, 409, "Enable phone sync on this PC first.")
+	addresses, _ := h.syncService.addresses()
+	if len(addresses) == 0 {
+		msg := "Enable phone sync on this PC first."
+		if detail, _ := h.syncService.status()["error"].(string); detail != "" {
+			msg = detail
+		}
+		hostError(w, 409, msg)
 		return
+	}
+	urls := make([]string, 0, len(addresses))
+	for _, a := range addresses {
+		urls = append(urls, a.URL)
 	}
 	const alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 	var raw [8]byte
@@ -347,7 +417,7 @@ func (h *financeHost) pair(w http.ResponseWriter) {
 	h.pairMu.Lock()
 	h.pairCode, h.pairUntil, h.pairTries = code, until, 0
 	h.pairMu.Unlock()
-	sendJSON(w, 200, map[string]any{"url": urls[0], "urls": urls, "fingerprint": h.fingerprint, "code": code, "expiresAt": until})
+	sendJSON(w, 200, map[string]any{"url": urls[0], "urls": urls, "addresses": addresses, "discovery": discoveryFor(addresses), "fingerprint": h.fingerprint, "code": code, "expiresAt": until})
 }
 
 func (h *financeHost) redeem(w http.ResponseWriter, r *http.Request) {
@@ -366,6 +436,7 @@ func (h *financeHost) redeem(w http.ResponseWriter, r *http.Request) {
 	if in.Name == "" {
 		in.Name = "Android device"
 	}
+	discovery := h.syncService.discovery()
 	h.pairMu.Lock()
 	defer h.pairMu.Unlock()
 	if !time.Now().Before(h.pairUntil) || h.pairTries >= 16 || h.pairCode == "" {
@@ -389,7 +460,7 @@ func (h *financeHost) redeem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.pairCode = ""
-	sendJSON(w, 200, map[string]string{"token": token, "hostId": d.HostID})
+	sendJSON(w, 200, map[string]any{"token": token, "hostId": d.HostID, "discovery": discovery})
 }
 
 func (h *financeHost) devices(w http.ResponseWriter) {

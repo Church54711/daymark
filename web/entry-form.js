@@ -1,10 +1,22 @@
-import { esc, categoryOptions, localDate, money } from "./ledger-ui.js";
+import {
+  cat,
+  esc,
+  categoryOptions,
+  expenseCategoryKeys,
+  localDate,
+  money,
+} from "./ledger-ui.js";
 export function openEntry(
   { client, openDialog, closeDialog, notify },
   entry,
   initialKind = "expense",
 ) {
   let kind = entry?.kind || initialKind;
+  const state = client.snapshot();
+  const available = expenseCategoryKeys(state.entries, state.plan);
+  const choicesFor = (category) =>
+    categoryOptions(category, false, available) +
+    '<option data-new-category value="">Create category…</option>';
   const form = document.createElement("form");
   form.className = "entry-form";
   form.innerHTML =
@@ -16,10 +28,11 @@ export function openEntry(
     esc(entry?.label) +
     '" placeholder="e.g. Groceries at the market"></label>' +
     '<div class="field-grid"><label>Category<select name="category">' +
-    categoryOptions(entry?.category || "groceries") +
+    choicesFor(entry?.category || "groceries") +
     '</select></label><label>Date<input type="date" name="date" required value="' +
     esc(entry?.date || localDate()) +
     '"></label></div>' +
+    '<label data-category-label hidden>New category name<input name="customCategory" maxlength="80" placeholder="e.g. Art supplies"></label>' +
     '<label>Note <span class="optional">(optional)</span><input maxlength="2000" name="note" value="' +
     esc(entry?.note) +
     '" placeholder="Add a detail"></label>' +
@@ -37,6 +50,16 @@ export function openEntry(
     err.textContent = message;
     err.hidden = false;
   };
+  const customLabel = form.querySelector("[data-category-label]");
+  function categoryChanged() {
+    const creating =
+      kind === "expense" &&
+      f.category.selectedOptions[0]?.hasAttribute("data-new-category");
+    customLabel.hidden = !creating;
+    f.customCategory.required = creating;
+    if (creating) f.customCategory.focus();
+  }
+  f.category.onchange = categoryChanged;
   function showKind() {
     form
       .querySelectorAll("[data-kind]")
@@ -48,10 +71,9 @@ export function openEntry(
     sel.innerHTML =
       kind === "income"
         ? '<option value="income">Income</option>'
-        : categoryOptions(
-            old === "income" ? entry?.category || "groceries" : old,
-          );
+        : choicesFor(old === "income" ? entry?.category || "groceries" : old);
     sel.disabled = kind === "income";
+    categoryChanged();
     f.label.placeholder =
       kind === "income" ? "e.g. Paycheck" : "e.g. Groceries at the market";
   }
@@ -91,7 +113,8 @@ export function openEntry(
           kind = previous.kind;
           showKind();
           if (kind === "expense")
-            f.category.innerHTML = categoryOptions(previous.category);
+            f.category.innerHTML = choicesFor(previous.category);
+          categoryChanged();
           f.label.value = previous.label;
           f.amount.value = (previous.amountCents / 100).toFixed(2);
           repeat.open = false;
@@ -114,13 +137,31 @@ export function openEntry(
     if (!Number.isSafeInteger(cents) || cents <= 0 || cents > 100000000000000)
       return fail("Enter an amount between $0.01 and $1 trillion.");
     if (!f.label.value.trim()) return fail("Give this entry a description.");
+    let category = f.category.value;
+    if (!customLabel.hidden) {
+      const name = f.customCategory.value.trim();
+      if (
+        !name ||
+        name.toLowerCase() === "income" ||
+        name === "__proto__" ||
+        name === "constructor" ||
+        name === "prototype"
+      )
+        return fail("Choose another expense category name.");
+      category =
+        available.find(
+          (key) =>
+            cat(key)[0].toLowerCase() === name.toLowerCase() ||
+            key.toLowerCase() === name.toLowerCase(),
+        ) || name;
+    }
     form.dataset.busy = "1";
     try {
       await client.saveEntry({
         ...entry,
         kind,
         label: f.label.value.trim(),
-        category: f.category.value,
+        category,
         amountCents: cents,
         date: f.date.value,
         note: f.note.value.trim(),
@@ -150,7 +191,17 @@ export function openEntry(
         try {
           await client.deleteEntry(entry.id, entry.version);
           closeDialog();
-          notify("Entry deleted");
+          notify("Entry deleted", {
+            label: "Undo",
+            run: async () => {
+              const receipt = await client.restoreEntries([entry]);
+              notify(
+                receipt.skipped
+                  ? "This entry is already in the ledger"
+                  : "Entry restored on this device",
+              );
+            },
+          });
         } catch (error) {
           const e = confirm.querySelector(".form-error");
           e.textContent = error.message;

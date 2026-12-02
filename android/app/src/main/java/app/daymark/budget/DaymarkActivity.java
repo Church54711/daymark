@@ -23,6 +23,7 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
+import android.window.OnBackInvokedDispatcher;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -49,6 +50,7 @@ public final class DaymarkActivity extends Activity {
     private WebView web;
     private String appearance;
     private PairingStore vault;
+    private PairedComputer computer;
     private volatile JSONObject pendingPair;
     private ValueCallback<Uri[]> picker;
     private String saveId;
@@ -59,6 +61,7 @@ public final class DaymarkActivity extends Activity {
         setTheme(isDark() ? R.style.DaymarkDark : R.style.DaymarkLight);
         super.onCreate(savedInstanceState);
         vault = new PairingStore(this);
+        computer = new PairedComputer(vault);
         takePairIntent(getIntent());
         frame = new FrameLayout(this);
         if (Build.VERSION.SDK_INT >= 30) {
@@ -90,6 +93,10 @@ public final class DaymarkActivity extends Activity {
         setContentView(frame);
         paintAppearance();
         web.loadUrl(INDEX);
+        if (Build.VERSION.SDK_INT >= 33) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::handleBack);
+        }
     }
 
     private boolean systemDark() {
@@ -215,7 +222,10 @@ public final class DaymarkActivity extends Activity {
                         + "worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; "
                         + "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' blob:; "
                         + "object-src 'none'; frame-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
-                return new WebResourceResponse(mimeType(path), null, 200, "OK", headers, input);
+                String mime = mimeType(path);
+                boolean text = mime.startsWith("text/") || mime.equals("application/javascript")
+                        || mime.equals("application/json") || mime.equals("image/svg+xml");
+                return new WebResourceResponse(mime, text ? "UTF-8" : null, 200, "OK", headers, input);
             } catch (IOException ignored) { return missing(); }
         }
 
@@ -292,37 +302,20 @@ public final class DaymarkActivity extends Activity {
         if ("POST".equals(method) && "/native/unpair".equals(path)) {
             vault.clear();
             pendingPair = null;
-            return json(200, status(null));
+            return json(200, PairedComputer.status(null));
         }
-        if ("POST".equals(method) && "/native/pair".equals(path)) {
-            JSONObject details = checkedPair(new JSONObject(body));
-            String origin = details.getString("url");
-            String pin = details.getString("fingerprint");
-            JSONObject redeem = new JSONObject().put("code", details.getString("code")).put("name", Build.MODEL);
-            HostTransport.Reply reply = HostTransport.send(origin, pin, null, "POST", "/api/pair/redeem", redeem.toString());
-            if (reply.status / 100 != 2) return reply;
-            String token = new JSONObject(reply.json).getString("token");
-            if (token.isEmpty()) return new HostTransport.Reply(502, error("The computer returned an invalid pairing."));
-            JSONObject credentials = new JSONObject().put("url", origin).put("fingerprint", pin).put("token", token);
-            vault.save(credentials);
-            pendingPair = null;
-            return json(200, status(credentials));
+        if ("POST".equals(method) && ("/native/pair".equals(path) || "/native/reconnect".equals(path))) {
+            HostTransport.Reply result = computer.connect(new JSONObject(body), "/native/reconnect".equals(path));
+            if (result.status / 100 == 2) pendingPair = null;
+            return result;
         }
         JSONObject credentials = vault.get();
-        if ("GET".equals(method) && "/native/status".equals(path)) return json(200, status(credentials));
+        if ("GET".equals(method) && "/native/status".equals(path)) return json(200, PairedComputer.status(credentials));
         if (path == null || !HostTransport.isLedgerRequest(method, path)) {
             return new HostTransport.Reply(404, error("This action is unavailable on Android."));
         }
         if (credentials == null) return new HostTransport.Reply(401, error("Pair this device with Daymark on Windows."));
-        return HostTransport.send(credentials.getString("url"), credentials.getString("fingerprint"),
-                credentials.getString("token"), method, path, body);
-    }
-
-    private static JSONObject status(JSONObject credentials) throws JSONException {
-        JSONObject result = new JSONObject().put("paired", credentials != null);
-        if (credentials != null) result.put("url", credentials.getString("url"))
-                .put("fingerprint", credentials.getString("fingerprint"));
-        return result;
+        return computer.request(credentials, method, path, body);
     }
 
     private static HostTransport.Reply json(int status, JSONObject value) {
@@ -397,19 +390,27 @@ public final class DaymarkActivity extends Activity {
         }
     }
 
-    @Override public void onBackPressed() {
-        if (web == null) { super.onBackPressed(); return; }
+    @Override public void onBackPressed() { handleBack(); }
+
+    private void handleBack() {
+        if (web == null) { leaveScreen(); return; }
         web.evaluateJavascript("(()=>{const d=document.querySelector('dialog[open]');"
                 + "if(d){d.dispatchEvent(new Event('cancel',{cancelable:true}))&&d.close();return true;}return false;})()", result -> {
             if (!"true".equals(result)) {
-                if (web != null && web.canGoBack()) web.goBack(); else super.onBackPressed();
+                if (web != null && web.canGoBack()) web.goBack(); else leaveScreen();
             }
         });
+    }
+
+    private void leaveScreen() {
+        if (Build.VERSION.SDK_INT < 33) { super.onBackPressed(); return; }
+        if (!isTaskRoot() || !moveTaskToBack(false)) finishAfterTransition();
     }
 
     @Override protected void onDestroy() {
         if (picker != null) { picker.onReceiveValue(null); picker = null; }
         worker.shutdownNow();
+        computer.close();
         if (web != null) {
             web.removeJavascriptInterface("PocketAndroid");
             web.destroy(); web = null;
