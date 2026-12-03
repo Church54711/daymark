@@ -2,9 +2,18 @@
 
 Daymark is a private USD spending journal for Tina. The Windows app and Android app share a manual ledger, interactive spending charts, a savings forecast, and a 401(k) or Roth IRA calculator. The app opens with an empty ledger. **Explore sample ledger** opens a separate, fictional workspace.
 
+## Install
+
+Download the Windows installer or the Android APK from [Daymark Releases](https://github.com/Church54711/tina-budgeting-app/releases/latest).
+
+- **Windows 10 or 11, x64.** Run the setup EXE as your normal Windows user, then open **Daymark** from Start. The installer places the app in your user profile. Your ledger is stored separately in `%LOCALAPPDATA%\TinaBudget`.
+- **Android 8 or later.** Download and open `Daymark-Android.apk` on the phone. If Android asks, allow the app that opened the download to install it.
+
+To update, stop the running Windows host from **Connections → Stop Windows host** and run the new installer. Install the new Android APK over the existing app to preserve its ledger and pairing.
+
 ## Get started
 
-1. Open `dist/Daymark.exe` on Windows 10 or 11 as your normal user. Keep it in the same folder when you update it so Windows can recognize the firewall rule for that location. The app uses Edge for its window, with a dedicated local profile, and offers a notification-area menu.
+1. Open **Daymark** from Start on Windows or from the app launcher on Android. On Windows, Daymark uses Edge for its window, with a dedicated local profile, and offers a notification-area menu.
 2. Choose **Add entry** to record a purchase or income. **Import statement** reads CSV, TSV, OFX, QFX, and text-based PDF files locally. Preview dates, amounts and categories before saving. Possible duplicates, transfers and matches to previously removed purchases start unchecked. Select one individually if it represents a separate purchase. The import screen can undo the latest import while preserving entries you edited afterward. For scanned PDFs or statements with running balances, use your bank’s CSV or OFX export when available.
 3. Switch **Month** to **Year** for annual totals. The annual chart compares all twelve months. Select a month to inspect it. Select a category in the spending ring to see its merchants and transactions. **Without housing** makes smaller categories easier to compare.
 4. In **Planner**, enter a dated savings balance, monthly take-home income and typical expenses. A weekly or monthly cutback shows the effect on December 31. **Retirement** models monthly deposits and compound growth at the rate you enter. A 401(k) can include a monthly employer contribution. The projections omit taxes, fees, statutory limits and inflation.
@@ -12,9 +21,11 @@ Daymark is a private USD spending journal for Tina. The Windows app and Android 
 
 For overlapping statements, Daymark remembers removed purchases. Windows checks again when an offline phone reconnects. An import that Windows flags stays out of spending totals, CSV exports and portable backups while you review it. In **Connections → Changes to review**, skip a transaction Windows already removed. If two different records have matching details, you can also confirm that the new one was a separate purchase. Other purchases can still sync. Some deletions from early development builds have only an exact-file identifier. Review overlapping exports from that period individually.
 
+Imported refunds count as money received. Cash flow includes the refund, while the spending chart shows the original purchase amount.
+
 ## Sync a phone at home
 
-Install `dist/Daymark-Android.apk` on Android 8 or later with a current Android System WebView. The phone can start its own ledger offline. To update, replace the Windows executable in its existing folder and install the new APK over the old one. The two builds are released together and Android updates use the same signing identity.
+The phone can start its own ledger offline. Use a current Android System WebView. The Windows and Android apps are released together and Android updates use the same signing identity.
 
 Connect the PC and phone to the same trusted home network. In Windows, open **Connections → Enable phone sync → Enable and pair**. Scan the QR with the phone’s camera or copy its pairing link into **Connections** on Android. Confirm on the phone. The code is single-use and expires in ten minutes. The phone verifies the PC’s certificate fingerprint before sending its device credential.
 
@@ -38,6 +49,8 @@ Use **Connections → Backup & restore** to export a portable JSON file. It cont
 
 ## Build and check
 
-On Windows with Go 1.23+ and PowerShell 7, run `./package-windows.ps1`. For Android use `./android/package.ps1 -SdkRoot <sdk>` with JDK 17+, Android SDK Platform 36 and Build Tools 35.0.0. The packaging script uses a stable local release signing key and verifies the APK signature and embedded UI files. Retain the original signing identity to ship Android updates.
+On Windows with Go 1.23+ and PowerShell 7, run `./package-windows.ps1` to build the x64 app. Then run `./package-installer.ps1` to wrap that executable in the per-user setup EXE. The installer build uses a checksum-verified portable NSIS compiler. For an offline build, pass `-CompilerArchive <path-to-nsis-3.13.zip>`.
+
+For Android use `./android/package.ps1 -SdkRoot <sdk>` with JDK 17+, Android SDK Platform 36 and Build Tools 35.0.0. The packaging script uses a stable local release signing key and verifies the APK signature and embedded UI files. Retain the original signing identity to ship Android updates.
 
 Run `go test ./...`, `go vet ./...`, `npm ci`, `npm test`, and `npm run test:e2e`. The browser suite uses installed Edge on Windows, temporary ledgers, synthetic financial data, and loopback-only sockets. Its Android bridge simulation exercises the shared UI and Windows sync protocol. The Android project also includes JVM tests for the native transport.
