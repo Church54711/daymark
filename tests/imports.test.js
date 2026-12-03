@@ -201,7 +201,7 @@ test('source fingerprints use the host format, preserve non-ASCII letters and sp
   const expected = createHash('sha256').update('2026-12-01\nexpense\n470\ntea cafÉ \u00a0x\u00a0','utf8').digest('hex');
   assert.equal(await statementMatch(row),expected);
   const [source] = await prepareImport(readRows('Date,Description,Amount\n'+date+',Tea ROOM,-4.70'),[],'A');
-  const edited = {...source,label:'Gift for Tina',amountCents:450,kind:'income',date:'2026-12-02'};
+  const edited = {...source,label:'Birthday gift',amountCents:450,kind:'income',date:'2026-12-02'};
   const corrected = await deletionMatches({pendingDeletedEntries:[edited]});
   assert.equal(corrected[source.id],await statementMatch(expense));
   const [overlap]=await prepareImport(readRows('Date,Description,Amount\n'+date+',tea room,-4.70'),[],'B',{

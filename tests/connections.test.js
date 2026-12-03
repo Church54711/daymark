@@ -191,7 +191,7 @@ test('an exact statement deletion or guarded rejection offers skip only and pres
 });
 
 test('former ledgers get human titles even if historic metadata only contains an address or machine ID',()=>{
-  assert.equal(formerLedgerTitle({label:'Tina’s office'}),'Former ledger · Tina’s office');
+  assert.equal(formerLedgerTitle({label:'Office computer'}),'Former ledger · Office computer');
   assert.equal(formerLedgerTitle({label:'Unpaired phone ledger'}),'Former phone ledger');
   for(const label of [undefined,'https://192.168.1.11:4321','192.168.1.11:4321','DESKTOP-4K3V62N',
     'android:abc:abc','f90c18b5-0000-48cc-8689-06c50b59a176','ledger-3963','Previous Windows ledger']) {

@@ -14,9 +14,10 @@ android {
         applicationId 'app.daymark.budget'
         minSdk 26
         targetSdk 35
-        versionCode 5
-        versionName '1.0'
+        versionCode 7
+        versionName '1.0.1'
     }
+    buildFeatures { buildConfig true }
 
     // Both devices ship the same application. Assets open entirely offline.
     sourceSets.main.assets.srcDirs = [rootProject.file('../web')]

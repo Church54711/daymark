@@ -1,6 +1,9 @@
 import tls from 'node:tls';
 import { once } from 'node:events';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+
+export const appVersion = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version;
 
 // All endpoints in this test are ephemeral loopback listeners under host.js.
 // Check the host-supplied certificate before sending even synthetic credentials.
@@ -19,13 +22,18 @@ async function checkedOrigin(url, fingerprint) {
 }
 
 // Browser adapter for the mobile UI. WebView and Keystore still need native coverage.
-export async function attachAndroidShell(context, { beforeSend, afterReceive } = {}) {
+export async function attachAndroidShell(context, { beforeSend, afterReceive, updateRequest } = {}) {
   let device;
   let origin;
   let online = true;
   let pairIntent = null;
   const exports = [];
   await context.exposeBinding('daymarkTestNative', async (_frame, method, path, raw) => {
+    if (path === '/native/updates' || path.startsWith('/native/updates/')) {
+      if (updateRequest) return updateRequest(method,path,raw ? JSON.parse(raw) : undefined);
+      if (method === 'GET' && path === '/native/updates') return [200,{currentVersion:appVersion,state:'idle'}];
+      return [503,{error:'This test phone has no update service.'}];
+    }
     if (path === '/native/status') return [200, device?.status ?? { paired: false }];
     if (path === '/native/pair-intent') return [200, pairIntent || {}];
     if (path === '/native/pair-intent/consume') {

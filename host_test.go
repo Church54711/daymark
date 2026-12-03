@@ -115,7 +115,7 @@ func TestHostPairSyncConflictsAndRevoke(t *testing.T) {
 		return hostCall(t, f.phone, m, phoneURL+p, token, b, status)
 	}
 	phone("POST", "/api/pair/redeem", "", map[string]any{"code": "incorrect"}, 401)
-	pairing := phone("POST", "/api/pair/redeem", "", map[string]any{"code": code, "name": "Tina's phone"}, 200)
+	pairing := phone("POST", "/api/pair/redeem", "", map[string]any{"code": code, "name": "Test phone"}, 200)
 	mobile := pairing["token"].(string)
 	if pairing["discovery"].(map[string]any)["addresses"].([]any)[0] != "127.0.0.1" {
 		t.Fatal("unexpected discovery address")

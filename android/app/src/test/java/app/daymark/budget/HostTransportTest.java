@@ -52,11 +52,11 @@ public class HostTransportTest {
         AtomicReference<String> queried = new AtomicReference<>();
         InetAddress[] answers = { InetAddress.getByName("::1"), InetAddress.getByName("192.168.1.44") };
         assertEquals(List.of("https://192.168.1.44:47832","https://172.20.1.12:47832"),
-                RecoveryAddresses.candidates(original, "Tina-PC.local", cached, name -> { queried.set(name); return answers; }));
-        assertEquals("tina-pc.local.", queried.get());
+                RecoveryAddresses.candidates(original, "Office-PC.local", cached, name -> { queried.set(name); return answers; }));
+        assertEquals("office-pc.local.", queried.get());
         InetAddress[] mixed = {answers[1], InetAddress.getByName("8.8.8.8")};
         assertEquals(List.of("https://172.20.1.12:47832"),
-                RecoveryAddresses.candidates(original, "tina-pc.local", cached, name -> mixed));
+                RecoveryAddresses.candidates(original, "office-pc.local", cached, name -> mixed));
         for (String invalid : List.of("untrusted.example", "sub.name.local", "a..local", "-bad.local","localhost","")) {
             assertEquals(List.of("https://172.20.1.12:47832"),
                     RecoveryAddresses.candidates(original, invalid, cached, name -> { throw new AssertionError("unexpected DNS"); }));

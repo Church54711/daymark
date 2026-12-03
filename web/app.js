@@ -42,6 +42,7 @@ function navHtml() {
 document
   .querySelectorAll(".primary-nav,.mobile-nav")
   .forEach((el) => (el.innerHTML = navHtml()));
+document.querySelector(".workspace-mark").innerHTML = icon("book", 20);
 function notify(message, action) {
   const el = document.querySelector("#notice");
   el.onfocusout = null;
@@ -198,6 +199,8 @@ async function render(forced) {
     else a.removeAttribute("aria-current");
   });
   const mode = document.querySelector("#mode-note");
+  document.querySelector(".rail-footer b").textContent =
+    active === live ? "Your ledger" : "Sample ledger";
   mode.innerHTML =
     active === live
       ? ""

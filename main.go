@@ -32,14 +32,6 @@ type hostRuntime struct {
 	SyncPort int    `json:"syncPort"`
 }
 
-func defaultHostDir() string {
-	dir := os.Getenv("LOCALAPPDATA")
-	if dir == "" {
-		dir, _ = os.UserConfigDir()
-	}
-	return filepath.Join(dir, "TinaBudget")
-}
-
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "-mcp" {
 		if err := runAgentMCP(os.Args[2:]); err != nil {
@@ -61,7 +53,7 @@ func main() {
 }
 
 func runHost() error {
-	dir := flag.String("data-dir", defaultHostDir(), "directory for this ledger and its credentials")
+	dir := flag.String("data-dir", "", "profile directory (defaults to Daymark in local app data; existing ledgers are retained)")
 	port := flag.Int("port", 47831, "local Windows app port (0 selects a free port)")
 	syncPort := flag.Int("sync-port", 47832, "HTTPS device sync port (0 selects a free port)")
 	syncBind := flag.String("sync-bind", "", "address for explicitly enabled phone sync (headless default 127.0.0.1)")
@@ -82,7 +74,7 @@ func runHost() error {
 	if *port < 0 || *port > 65535 || *syncPort < 0 || *syncPort > 65535 {
 		return errors.New("ports must be in the range 0..65535")
 	}
-	profile, err := filepath.Abs(*dir)
+	profile, err := resolveProfileDir(*dir)
 	if err != nil {
 		return err
 	}

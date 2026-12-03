@@ -1,4 +1,5 @@
 import {backupDue, computerAddress, formerLedgerTitle, importConflictKind, makeBackup, pairingLink, parsePairing, previewBackup, readBackup, recoveryExport, recoveryPreview, removedImportReview, restoreOutcome, transactionCSV} from './connections-data.js';
+import {updatesFor} from './app-updates.js';
 
 const icons = {
   devices: '<rect x="2" y="4" width="15" height="12" rx="2"/><path d="M5 20h8m-4-4v4"/><rect x="15" y="10" width="7" height="11" rx="1.5"/>',
@@ -228,6 +229,60 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
   const path = group('cx-device-path',icon('desktop'),el('span','cx-dotted-path'),icon('phone'));
   path.setAttribute('aria-hidden','true');
   hero.append(heroCopy,path);
+  const updateCard=demo?null:section('App updates','refresh','Check GitHub for a new release of Daymark.');
+  let stopUpdates;
+  if (updateCard) {
+    updateCard.classList.add('cx-updates');
+    const title=updateCard.querySelector('h2');
+    title.id='cx-updates-heading';
+    updateCard.setAttribute('aria-labelledby',title.id);
+    const updates=updatesFor(client);
+    const installed=el('p','cx-update-version');
+    const message=el('p','cx-update-message');
+    message.setAttribute('role','status');
+    message.setAttribute('aria-live','polite');
+    const check=button('Check for updates',()=>updates.check());
+    const refresh=button('Refresh installed version',()=>updates.load());
+    const actionLabel=android?'Download update':'Install update';
+    const install=button(actionLabel,()=>{
+      const {currentVersion,latestVersion,state,phase}=updates.current;
+      if (phase!=='ready' || state!=='available') return;
+      const heading=android?'Download Daymark update?':'Install Daymark update?';
+      const explain=android?'Your system browser will open the APK download. Open the downloaded file and choose Update in Android.':
+        'Daymark will download and verify the installer, then close. Follow the Windows installer to finish.';
+      const start=button(actionLabel,()=>{
+        closeDialog();
+        if (active) return updates.install(latestVersion);
+      },'cx-primary');
+      dialog(heading,panel(para('Update Daymark from '+currentVersion+' to '+latestVersion+'.'),para(explain),actions(button('Cancel',closeDialog),start)));
+    },'cx-primary');
+    updateCard.append(installed,message,actions(install,check,refresh));
+    stopUpdates=updates.subscribe(({currentVersion,latestVersion,state,phase,error})=>{
+      installed.hidden=!currentVersion;
+      installed.textContent=currentVersion?'Installed version '+currentVersion:'';
+      const available=state==='available';
+      const started=phase==='started', uncertain=phase==='uncertain';
+      const pending=['checking','installing','loading'].includes(phase);
+      const needsLocal=uncertain || (!currentVersion && !pending);
+      const text={
+        loading:'Reading the installed version…',checking:'Checking GitHub for updates…',
+        installing:android?'Opening the update in your browser…':'Downloading and verifying the Windows installer…',
+        started:android?'Download opened in your browser. Open the downloaded APK and choose Update.':'Installer started. Daymark will close to finish the update.',
+        uncertain:'Windows disconnected before Daymark confirmed the installer. Look for Daymark Setup. After setup finishes or Daymark reopens, refresh the installed version.'
+      };
+      message.textContent=error || text[phase] || (available?'Daymark '+latestVersion+' is available.':state==='current'?'Daymark is up to date.':'');
+      message.hidden=!message.textContent;
+      message.classList.toggle('cx-update-error',!!error || uncertain);
+      install.hidden=!available || started || uncertain || phase==='loading';
+      install.disabled=pending;
+      check.hidden=needsLocal || (started&&!android) || phase==='installing';
+      check.disabled=pending;
+      check.classList.toggle('cx-primary',!available || started);
+      refresh.hidden=!needsLocal;
+      refresh.disabled=pending;
+    });
+    if (!updates.current.currentVersion && updates.current.phase==='ready') updates.load();
+  }
   const devicesCard = section('Paired devices','devices','Phones with access to your Windows ledger.');
   const deviceList = group('cx-device-list');
   const refreshDevices = button('Refresh device list',loadDevices,'cx-subtle');
@@ -765,7 +820,7 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
     } catch { /* Manual pairing is available even without an Android link intent. */ }
     finally {checkingIntent=false;}
   };
-  const grid = group('cx-grid',devicesCard,agentsCard,backups);
+  const grid = group('cx-grid',updateCard,devicesCard,agentsCard,backups);
   page.append(heading,hero,conflicts,grid,recoveryCard);
   container.replaceChildren(page);
   paintGrant(); paint(snapshot);
@@ -788,6 +843,6 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
   window.addEventListener('daymark-backup-history',refreshBackup);
   window.addEventListener('storage',refreshBackup);
   checkIntent();
-  return () => {active = false; unsubscribe?.(); stopPlaid?.(); window.removeEventListener('daymark-pair-intent',checkIntent);
+  return () => {active = false; unsubscribe?.(); stopUpdates?.(); stopPlaid?.(); window.removeEventListener('daymark-pair-intent',checkIntent);
     window.removeEventListener('daymark-backup-history',refreshBackup);window.removeEventListener('storage',refreshBackup);};
 }

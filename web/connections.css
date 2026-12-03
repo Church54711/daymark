@@ -245,6 +245,22 @@
   color: var(--ink, #23382e);
   margin: 0;
 }
+.cx-update-version {
+  color:var(--ink);
+  margin:.75rem 0 0;
+  font-size:.92rem;
+  font-weight:600;
+  font-variant-numeric:tabular-nums;
+  overflow-wrap:anywhere;
+}
+.cx-update-message {
+  color:var(--muted);
+  margin:.35rem 0 0;
+  font-size:.88rem;
+  line-height:1.5;
+  overflow-wrap:anywhere;
+}
+.cx-update-message.cx-update-error { color:var(--warning-text); }
 .cx-device-list {
   margin-top: 0.75rem;
 }

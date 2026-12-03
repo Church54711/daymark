@@ -35,12 +35,15 @@ test('sample and real ledgers stay separate, and a transaction can be edited and
   await openLedger(page, host.url);
   await expect.poll(async () => (await ledgerState(page)).entries.length).toBe(0);
   await expect(button(page, 'Explore sample ledger')).toBeVisible();
+  await expect(page.locator('.rail-footer b')).toHaveText('Your ledger');
   await capture(page, 'desktop-first-run', { fullPage: true });
   await button(page, 'Explore sample ledger').click();
   await expect(button(page, 'Exit sample')).toBeVisible();
+  await expect(page.locator('.rail-footer b')).toHaveText('Sample ledger');
   await expect(page.locator('[data-edit]').first()).toBeVisible();
   expect((await ledgerState(page)).entries).toHaveLength(0);
   await button(page, 'Exit sample').click();
+  await expect(page.locator('.rail-footer b')).toHaveText('Your ledger');
   await addExpense(page, 'QA neighborhood café', '6.75');
   await expect.poll(async () => (await ledgerState(page)).entries[0]?.amountCents).toBe(675);
   await navigate(page, 'Activity');

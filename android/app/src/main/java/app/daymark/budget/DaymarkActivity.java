@@ -4,6 +4,8 @@ import android.app.Activity;
 import android.app.UiModeManager;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
@@ -32,6 +34,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -47,6 +50,8 @@ public final class DaymarkActivity extends Activity {
     private static final int PICK_FILE = 10;
     private static final int SAVE_FILE = 11;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ExecutorService updateWorker = Executors.newSingleThreadExecutor();
+    private final AppUpdates updates = new AppUpdates(BuildConfig.VERSION_NAME, AppUpdates::github);
     private FrameLayout frame;
     private WebView web;
     private String appearance;
@@ -268,6 +273,10 @@ public final class DaymarkActivity extends Activity {
 
         @JavascriptInterface public void request(String id, String method, String path, String bodyJson) {
             if (id == null || id.length() > 128 || worker.isShutdown()) return;
+            if (path != null && path.startsWith("/native/updates")) {
+                updateWorker.execute(() -> updateRequest(id, method, path, bodyJson));
+                return;
+            }
             worker.execute(() -> {
                 try {
                     if (bodyJson != null && bodyJson.length() > 32 * 1024 * 1024) {
@@ -292,6 +301,73 @@ public final class DaymarkActivity extends Activity {
                     respond(id, 0, error("Can't reach Daymark. Check that Windows is open and both devices use the same network."));
                 }
             });
+        }
+    }
+
+    private void updateRequest(String id, String method, String path, String body) {
+        try {
+            if ("GET".equals(method) && "/native/updates".equals(path)) {
+                respond(id, 200, updates.idle().json());
+            } else if ("POST".equals(method) && "/native/updates/check".equals(path)) {
+                respond(id, 200, updates.check().json());
+            } else if ("POST".equals(method) && "/native/updates/install".equals(path)) {
+                if (body == null || body.length() > 1024) throw new IllegalArgumentException("Invalid update request.");
+                String download = updates.verifiedDownload(new JSONObject(body).getString("version"));
+                runOnUiThread(() -> openApkInBrowser(id, download));
+            } else {
+                respond(id, 404, error("Unknown update action."));
+            }
+        } catch (IllegalArgumentException | JSONException e) {
+            respond(id, 400, error(e instanceof IllegalArgumentException ? e.getMessage() : "Invalid update request."));
+        } catch (SSLException e) {
+            respond(id, 502, error("Android could not verify GitHub's secure connection."));
+        } catch (java.net.SocketTimeoutException e) {
+            respond(id, 504, error("GitHub's update check timed out. Try again later."));
+        } catch (java.net.UnknownHostException | java.net.ConnectException e) {
+            respond(id, 503, error("Cannot reach GitHub. Check your internet connection and try again."));
+        } catch (IOException e) {
+            respond(id, 502, error(e.getMessage() == null ? "GitHub's update check failed." : e.getMessage()));
+        }
+    }
+
+    private void openApkInBrowser(String id, String verifiedUrl) {
+        // Resolve generic HTTPS browsers, then send only the reconstructed GitHub APK
+        // URL. A deep-link handler for github.com is not necessarily a web browser.
+        Intent probe = new Intent(Intent.ACTION_VIEW, Uri.parse("https://daymark.invalid/"))
+                .addCategory(Intent.CATEGORY_BROWSABLE);
+        PackageManager manager = getPackageManager();
+        ResolveInfo preferred = manager.resolveActivity(probe, PackageManager.MATCH_DEFAULT_ONLY);
+        Map<String,Intent> browsers = new LinkedHashMap<>();
+        for (ResolveInfo info : manager.queryIntentActivities(probe,
+                PackageManager.MATCH_DEFAULT_ONLY | PackageManager.GET_RESOLVED_FILTER)) {
+            if (info.activityInfo == null || info.filter == null) continue;
+            boolean anyHost = info.filter.countDataAuthorities() == 0;
+            for (int i = 0; i < info.filter.countDataAuthorities(); i++) {
+                if ("*".equals(info.filter.getDataAuthority(i).getHost())) anyHost = true;
+            }
+            if (!anyHost) continue;
+            String pkg = info.activityInfo.packageName;
+            browsers.put(pkg, new Intent(Intent.ACTION_VIEW, Uri.parse(verifiedUrl))
+                    .addCategory(Intent.CATEGORY_BROWSABLE).setPackage(pkg));
+        }
+        if (browsers.isEmpty()) {
+            respond(id, 503, error("No web browser is available to open the Android download."));
+            return;
+        }
+        Intent launch = preferred == null || preferred.activityInfo == null ? null : browsers.get(preferred.activityInfo.packageName);
+        if (launch == null) {
+            Intent[] choices = browsers.values().toArray(new Intent[0]);
+            launch = choices[0];
+            if (choices.length > 1) {
+                launch = Intent.createChooser(launch, "Download Daymark with")
+                        .putExtra(Intent.EXTRA_INITIAL_INTENTS, java.util.Arrays.copyOfRange(choices, 1, choices.length));
+            }
+        }
+        try {
+            startActivity(launch);
+            respond(id, 200, "{\"started\":true}");
+        } catch (ActivityNotFoundException | SecurityException e) {
+            respond(id, 503, error("Android could not open the download in a browser."));
         }
     }
 
@@ -410,6 +486,7 @@ public final class DaymarkActivity extends Activity {
     @Override protected void onDestroy() {
         if (picker != null) { picker.onReceiveValue(null); picker = null; }
         worker.shutdownNow();
+        updateWorker.shutdownNow();
         computer.close();
         if (web != null) {
             web.removeJavascriptInterface("PocketAndroid");

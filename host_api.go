@@ -19,6 +19,7 @@ import (
 )
 
 type financeHost struct {
+	updates     hostUpdater
 	agentMu     sync.RWMutex
 	syncService *deviceListener
 	quit        func()
@@ -156,6 +157,10 @@ func (h *financeHost) handler(desktop bool) http.Handler {
 			h.changePlan(w, r)
 		case role != "desktop":
 			hostError(w, 403, "This operation requires the Windows app.")
+		case path == "/api/updates" && r.Method == "GET",
+			path == "/api/updates/check" && r.Method == "POST",
+			path == "/api/updates/install" && r.Method == "POST":
+			h.handleUpdates(w, r)
 		case path == "/api/pair" && r.Method == "GET":
 			h.pair(w)
 		case path == "/api/sync" && r.Method == "GET":

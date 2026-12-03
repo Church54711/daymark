@@ -4,12 +4,19 @@ Daymark is a private USD spending journal. The Windows app and Android app share
 
 ## Install
 
-Download the Windows installer or the Android APK from [Daymark Releases](https://github.com/Church54711/tina-budgeting-app/releases/latest).
+Download the Windows installer or the Android APK from [Daymark Releases](https://github.com/Church54711/daymark/releases/latest).
 
-- **Windows 10 or 11, x64.** Run the setup EXE as your normal Windows user, then open **Daymark** from Start. The installer places the app in your user profile. Your ledger is stored separately in `%LOCALAPPDATA%\TinaBudget`.
+- **Windows 10 or 11, x64.** Run the setup EXE as your normal Windows user, then open **Daymark** from Start. The installer keeps the app and your ledger in separate folders under your Windows profile.
 - **Android 8 or later.** Download and open `Daymark-Android.apk` on the phone. If Android asks, allow the app that opened the download to install it.
 
-To update, stop the running Windows host from **Connections → Stop Windows host** and run the new installer. Install the new Android APK over the existing app to preserve its ledger and pairing.
+## Update
+
+Open **Connections → App updates → Check for updates** to check the latest stable release on GitHub. The check runs when you ask for it and sends no ledger records or API keys.
+
+- **Windows.** Choose **Install update**. Daymark downloads the installer, verifies its SHA-256 against the release on GitHub, then closes so setup can replace the app. Open Daymark from Start when setup finishes.
+- **Android.** Choose **Download update**, open the APK from your browser’s downloads, then tap **Update**. Android checks the app signature and keeps your records and pairing.
+
+If you’re using version 1.0.0, install the latest release manually once to get the updater. On Windows, choose **Connections → Stop Windows host** before running the installer.
 
 ## Get started
 
@@ -33,7 +40,7 @@ Keep the PC awake and Daymark running for sync. If the Windows firewall asks, al
 
 ## Appearance
 
-Open **Appearance** in the top bar to choose system, light or dark mode, a color palette or custom accent, text size, spacing, and the dashboard layout. Preferences stay on the device so Tina can use different settings for her monitor and phone.
+Open **Appearance** in the top bar to choose system, light or dark mode, a color palette or custom accent, text size, spacing, and the dashboard layout. You can use different settings on your computer and phone.
 
 ## Optional bank and AI connections
 
@@ -43,7 +50,7 @@ Open **Appearance** in the top bar to choose system, light or dark mode, a color
 
 ## Data and backups
 
-The Windows data directory defaults to `%LOCALAPPDATA%\TinaBudget`. Windows protects the host ledger, sync identity and saved service credentials with the current user's DPAPI keys. The desktop window and Android app also maintain local IndexedDB caches for offline work. Android stores its pairing credential with Android Keystore protection. Financial entries remain accessible to the person using the unlocked device.
+New Windows installations store data in `%LOCALAPPDATA%\Daymark`. Upgrades keep your existing data folder, records and paired devices. Windows protects the host ledger, sync identity and saved service credentials with the current user's DPAPI keys. The desktop window and Android app also maintain local IndexedDB caches for offline work. Android stores its pairing credential with Android Keystore protection. Financial entries remain accessible to the person using the unlocked device.
 
 Use **Connections → Backup & restore** to export a portable JSON file. It contains financial records in plain text. Restore previews what will be added and preserves existing edits. You can bring back previously deleted entries. The restore receipt tracks each change through Windows confirmation and shows any conflict choices. On Android, **Connections → Ledger recovery** lets you inspect a former ledger after a Windows restore or a switch to another PC. Export a portable backup of its entries and plan, or save a recovery file with the pending changes and deletions for review. Device credentials and service keys stay out of backups. A monthly backup reminder can be snoozed. You can also export transactions as CSV for a spreadsheet. Windows retains the previous encrypted ledger save and offers recovery if the main file becomes unreadable. Keep a portable backup somewhere private for recovery after a PC or Windows profile loss.
 
