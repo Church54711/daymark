@@ -1,6 +1,6 @@
 # Daymark
 
-Daymark is a private USD spending journal for Tina. The Windows app and Android app share a manual ledger, interactive spending charts, a savings forecast, and a 401(k) or Roth IRA calculator. The app opens with an empty ledger. **Explore sample ledger** opens a separate, fictional workspace.
+Daymark is a private USD spending journal. The Windows app and Android app share a manual ledger, interactive spending charts, a savings forecast, and a 401(k) or Roth IRA calculator. The app opens with an empty ledger. **Explore sample ledger** opens a separate, fictional workspace.
 
 ## Install
 
