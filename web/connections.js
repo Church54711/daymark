@@ -246,10 +246,10 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
     const actionLabel=android?'Download update':'Install update';
     const install=button(actionLabel,()=>{
       const {currentVersion,latestVersion,state,phase}=updates.current;
-      if (phase!=='ready' || state!=='available') return;
+      if ((phase!=='ready' && !(android && phase==='started')) || state!=='available') return;
       const heading=android?'Download Daymark update?':'Install Daymark update?';
-      const explain=android?'Your system browser will open the APK download. Open the downloaded file and choose Update in Android.':
-        'Daymark will download and verify the installer, then close. Follow the Windows installer to finish.';
+      const explain=android?'Choose a browser if Android asks. Open the downloaded APK and tap Update.':
+        'Daymark will download and verify the installer. Close this window once setup opens, then reopen Daymark from Start after installation.';
       const start=button(actionLabel,()=>{
         closeDialog();
         if (active) return updates.install(latestVersion);
@@ -263,21 +263,22 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
       const available=state==='available';
       const started=phase==='started', uncertain=phase==='uncertain';
       const pending=['checking','installing','loading'].includes(phase);
-      const needsLocal=uncertain || (!currentVersion && !pending);
+      const finishedOnWindows=!android && (started || uncertain);
+      const needsLocal=!currentVersion && !pending && !finishedOnWindows;
       const text={
         loading:'Reading the installed version…',checking:'Checking GitHub for updates…',
         installing:android?'Opening the update in your browser…':'Downloading and verifying the Windows installer…',
-        started:android?'Download opened in your browser. Open the downloaded APK and choose Update.':'Installer started. Daymark will close to finish the update.',
-        uncertain:'Windows disconnected before Daymark confirmed the installer. Look for Daymark Setup. After setup finishes or Daymark reopens, refresh the installed version.'
+        started:android?'Choose a browser if prompted. Open the downloaded APK and tap Update. If you canceled, choose Download update to try again.':'Installer started. Close this window, finish setup, then reopen Daymark from Start.',
+        uncertain:'Windows disconnected before confirming setup. Close this window. If Daymark Setup is open, finish it. Then reopen Daymark from Start to check the installed version.'
       };
       message.textContent=error || text[phase] || (available?'Daymark '+latestVersion+' is available.':state==='current'?'Daymark is up to date.':'');
       message.hidden=!message.textContent;
       message.classList.toggle('cx-update-error',!!error || uncertain);
-      install.hidden=!available || started || uncertain || phase==='loading';
+      install.hidden=!available || finishedOnWindows || phase==='loading';
       install.disabled=pending;
-      check.hidden=needsLocal || (started&&!android) || phase==='installing';
+      check.hidden=needsLocal || finishedOnWindows || phase==='installing';
       check.disabled=pending;
-      check.classList.toggle('cx-primary',!available || started);
+      check.classList.toggle('cx-primary',!available);
       refresh.hidden=!needsLocal;
       refresh.disabled=pending;
     });

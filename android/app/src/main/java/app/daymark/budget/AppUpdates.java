@@ -77,8 +77,11 @@ final class AppUpdates {
     }
 
     String verifiedDownload(String version) {
+        if (version == null || !VERSION.matcher(version).matches()) {
+            throw new IllegalArgumentException("Supply a valid update version.");
+        }
         if (offered == null || !offered.equals(version)) {
-            throw new IllegalArgumentException("Check for updates again before downloading this version.");
+            throw new IllegalStateException("Check for updates again before downloading this version.");
         }
         return officialAsset(offered);
     }

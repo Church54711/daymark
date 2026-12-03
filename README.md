@@ -13,7 +13,7 @@ Download the Windows installer or the Android APK from [Daymark Releases](https:
 
 Open **Connections → App updates → Check for updates** to check the latest stable release on GitHub. The check runs when you ask for it and sends no ledger records or API keys.
 
-- **Windows.** Choose **Install update**. Daymark downloads the installer, verifies its SHA-256 against the release on GitHub, then closes so setup can replace the app. Open Daymark from Start when setup finishes.
+- **Windows.** Choose **Install update**. Daymark downloads and verifies the installer against the SHA-256 on GitHub. Close the old Daymark window when setup opens. After installation, reopen Daymark from Start.
 - **Android.** Choose **Download update**, open the APK from your browser’s downloads, then tap **Update**. Android checks the app signature and keeps your records and pairing.
 
 If you’re using version 1.0.0, install the latest release manually once to get the updater. On Windows, choose **Connections → Stop Windows host** before running the installer.

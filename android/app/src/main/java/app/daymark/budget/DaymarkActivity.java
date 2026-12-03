@@ -317,6 +317,8 @@ public final class DaymarkActivity extends Activity {
             } else {
                 respond(id, 404, error("Unknown update action."));
             }
+        } catch (IllegalStateException e) {
+            respond(id, 409, error(e.getMessage()));
         } catch (IllegalArgumentException | JSONException e) {
             respond(id, 400, error(e instanceof IllegalArgumentException ? e.getMessage() : "Invalid update request."));
         } catch (SSLException e) {

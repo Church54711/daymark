@@ -87,12 +87,19 @@ test('Windows checks only on request, retries offline, and starts only the confi
     await openConnections(page);
     await expect(card).toContainText('Windows disconnected');
     expect(installs).toBe(1);
-    await button(card,'Refresh installed version').click();
+    await expect(card).toContainText('reopen Daymark from Start');
+    await expect(button(card,'Refresh installed version')).toBeHidden();
+    await page.goto('about:blank');
+    await page.goto(host.url);
+    await openConnections(page);
+    await expect(card).toContainText(appVersion);
     await expect(install).toBeHidden();
     await check.click();
     await install.click();
     await button(confirm,'Install update').click();
     await expect(card).toContainText('Installer started');
+    await expect(card).toContainText('reopen Daymark from Start');
+    await expect(check).toBeHidden();
     await expect(install).toBeHidden();
     expect(calls.filter(call=>call.path.endsWith('/check')).map(call=>call.data)).toEqual([{},{},{},{}]);
     expect(calls.filter(call=>call.path.endsWith('/install'))).toEqual([
@@ -148,11 +155,19 @@ test('an unpaired Android phone reviews the release before opening its download'
     await capture(mobile,'mobile-update-confirmation');
     await button(confirm,'Download update').click();
     await expect(confirm).toBeHidden();
-    await expect(card).toContainText('Download opened in your browser');
+    await expect(card).toContainText('Choose a browser if prompted');
+    await button(card,'Download update').click();
+    await expect(confirm).toContainText(replacementVersion);
+    await button(confirm,'Cancel').click();
+    expect(calls.filter(call=>call.path.endsWith('/install'))).toHaveLength(2);
+    await button(card,'Download update').click();
+    await button(confirm,'Download update').click();
+    await expect(card).toContainText('Choose a browser if prompted');
     expect(calls.filter(call=>call.method==='POST')).toEqual([
       {method:'POST',path:'/native/updates/check',data:{}},
       {method:'POST',path:'/native/updates/install',data:{version:nextVersion}},
       {method:'POST',path:'/native/updates/check',data:{}},
+      {method:'POST',path:'/native/updates/install',data:{version:replacementVersion}},
       {method:'POST',path:'/native/updates/install',data:{version:replacementVersion}}
     ]);
     expect(external).toEqual([]);

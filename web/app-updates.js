@@ -23,16 +23,14 @@ export function updatesFor(client) {
   };
   async function run(action,version) {
     if (busy(model.phase)) return;
-    if (model.phase==='uncertain' && action!=='load') return;
-    if (model.phase==='started' && !(android && action==='check')) return;
+    if (model.phase==='uncertain' || (model.phase==='started' && !android)) return;
     if (action==='install' && (model.state!=='available' || !version || version!==model.latestVersion)) return;
-    const wasUncertain=model.phase==='uncertain';
     publish({phase:{load:'loading',check:'checking',install:'installing'}[action],error:''});
     try {
       if (action==='install') {
         const reply=await client.request('POST',base+'/install',{version});
         if (reply?.started!==true) {
-          publish({phase:android?'ready':'uncertain',error:'Daymark could not confirm the update started.'});
+          publish({phase:android?'ready':'uncertain',error:android?'Daymark could not open the download link.':''});
           return;
         }
         publish({phase:'started'});
@@ -42,7 +40,7 @@ export function updatesFor(client) {
       }
     } catch (err) {
       const networkLoss=err?.status===0 || err instanceof TypeError || ['AbortError','TimeoutError','NetworkError'].includes(err?.name);
-      const uncertain=wasUncertain || (!android && action==='install' && networkLoss);
+      const uncertain=!android && action==='install' && networkLoss;
       const fallback=action==='check'?'Check your internet connection and try again.':
         action==='install'?'Try the update again.':'Reopen Daymark and refresh the installed version.';
       const message=networkLoss ? fallback : err?.message || fallback;

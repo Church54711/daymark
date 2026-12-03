@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {updatesFor} from '../web/app-updates.js';
+import {LedgerClient} from '../web/client.js';
 
 const installed={currentVersion:'1.0.0',latestVersion:'',state:'idle'};
 const offer={...installed,latestVersion:'1.0.1',state:'available'};
@@ -55,10 +56,22 @@ test('native release state controls the offer and the confirmed version remains 
   assert.equal(same.calls.length,1);
 });
 
-test('lost Windows install acknowledgment requires local refresh before another attempt',async()=>{
-  let reopened=false;
+test('only the installer uses the Windows host download deadline',async()=>{
+  const calls=[];
+  const win={fetch:async(path,options)=>{
+    calls.push({path,options});
+    return Response.json({started:true});
+  }};
+  const client=new LedgerClient({platform:'windows',win});
+  assert.deepEqual(await client.request('POST','/api/updates/install',{version:'1.0.2'}),{started:true});
+  assert.equal(calls[0].options.signal,undefined);
+  await client.request('POST','/api/updates/check',{});
+  assert.ok(calls[1].options.signal instanceof AbortSignal);
+});
+
+test('lost Windows install acknowledgment requires reopening the app before another attempt',async()=>{
   const {updates,calls}=fixture('windows',path=>{
-    if (path.endsWith('/install') || reopened) throw new TypeError('Failed to fetch');
+    if (path.endsWith('/install')) throw new TypeError('Failed to fetch');
     return offer;
   });
   await updates.check();
@@ -67,13 +80,13 @@ test('lost Windows install acknowledgment requires local refresh before another 
   await updates.check();
   await updates.install('1.0.1');
   assert.equal(calls.length,2);
-  reopened=true;
   await updates.load();
   assert.equal(updates.current.phase,'uncertain');
-  reopened=false;
-  await updates.load();
-  assert.equal(updates.current.phase,'ready');
-  assert.equal(calls.at(-1).method,'GET');
+  assert.equal(calls.length,2);
+  const reopened=fixture('windows',()=>installed);
+  await reopened.updates.load();
+  assert.equal(reopened.updates.current.phase,'ready');
+  assert.equal(reopened.calls[0].method,'GET');
 });
 
 test('a stale Android offer requires a new check and a confirmed browser handoff',async()=>{
@@ -97,8 +110,9 @@ test('a stale Android offer requires a new check and a confirmed browser handoff
   await updates.install('1.0.2');
   assert.equal(updates.current.phase,'started');
   await updates.install('1.0.2');
-  assert.equal(calls.length,4);
-  assert.deepEqual(calls.at(-1),{method:'POST',path:'/native/updates/install',body:{version:'1.0.2'}});
+  assert.equal(calls.length,5);
+  const expected={method:'POST',path:'/native/updates/install',body:{version:'1.0.2'}};
+  assert.deepEqual(calls.slice(-2),[expected,expected]);
 });
 
 test('a failed manual check is retryable and incomplete release information cannot launch an updater',async()=>{

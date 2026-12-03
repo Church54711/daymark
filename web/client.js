@@ -140,7 +140,9 @@ function transport(win) {
     const response = await win.fetch(path, {
       method, headers, body: body === undefined ? undefined : JSON.stringify(body),
       credentials: 'omit', cache: 'no-store', redirect: 'error',
-      signal: AbortSignal.timeout(path === '/api/ai/ask' || path === '/api/plaid/transactions' ? 120_000 : 25_000),
+      // The host sets the installer download deadline and waits for Windows to open setup.
+      signal: path === '/api/updates/install' ? undefined :
+        AbortSignal.timeout(path === '/api/ai/ask' || path === '/api/plaid/transactions' ? 120_000 : 25_000),
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new RequestError(response.status, data);

@@ -24,16 +24,19 @@ public class AppUpdatesTest {
         assertEquals("idle", updates.idle().state);
         assertEquals("1.9.99", updates.idle().currentVersion);
         assertEquals(0, calls.get());
-        assertThrows(IllegalArgumentException.class, () -> updates.verifiedDownload("1.10.0"));
+        assertThrows(IllegalStateException.class, () -> updates.verifiedDownload("1.10.0"));
+        assertThrows(IllegalArgumentException.class, () -> updates.verifiedDownload("not a version"));
         AppUpdates.Status checked = updates.check();
         assertEquals("available", checked.state);
         assertEquals("1.10.0", checked.latestVersion);
         assertEquals(1, calls.get());
         assertEquals(OFFICIAL, updates.verifiedDownload("1.10.0"));
-        assertThrows(IllegalArgumentException.class, () -> updates.verifiedDownload("2.0.0"));
+        assertThrows(IllegalStateException.class, () -> updates.verifiedDownload("2.0.0"));
+        assertEquals(OFFICIAL, updates.verifiedDownload("1.10.0"));
+        assertEquals(1, calls.get());
         response.set(new AppUpdates.Release("v1.9.99", true, List.of()));
         assertEquals("current", updates.check().state);
-        assertThrows(IllegalArgumentException.class, () -> updates.verifiedDownload("1.10.0"));
+        assertThrows(IllegalStateException.class, () -> updates.verifiedDownload("1.10.0"));
         response.set(new AppUpdates.Release("v1.8.50", true, List.of()));
         assertEquals("current", updates.check().state);
     }
@@ -52,7 +55,7 @@ public class AppUpdatesTest {
                 new AppUpdates.Release("v1.10.0", true, List.of(OFFICIAL + "?redirect=elsewhere")))) {
             var updates = new AppUpdates("1.0.1", () -> bad);
             assertThrows(IOException.class, updates::check);
-            assertThrows(IllegalArgumentException.class, () -> updates.verifiedDownload("1.10.0"));
+            assertThrows(IllegalStateException.class, () -> updates.verifiedDownload("1.10.0"));
         }
     }
 
@@ -64,7 +67,7 @@ public class AppUpdatesTest {
         });
         updates.check();
         assertThrows(IOException.class, updates::check);
-        assertThrows(IllegalArgumentException.class, () -> updates.verifiedDownload("1.10.0"));
+        assertThrows(IllegalStateException.class, () -> updates.verifiedDownload("1.10.0"));
     }
 
     @Test public void checksSendOnlyPublicHeadersAndRejectRedirectsOrOversizedResponses() throws Exception {
