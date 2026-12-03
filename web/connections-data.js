@@ -134,6 +134,7 @@ export function restoreOutcome(receipt,platform,paired) {
   }
   if (receipt.conflicts) parts.push(changes(receipt.conflicts) + ' awaiting a decision in Changes to review.');
   if (receipt.keptWindows) parts.push('You kept the Windows version for ' + changes(receipt.keptWindows) + '.');
+  if (receipt.retainedOnWindows) parts.push('The Windows version was retained for ' + changes(receipt.retainedOnWindows) + '. This older receipt records the outcome only.');
   if (receipt.changed) parts.push(changes(receipt.changed) + ' superseded by later edits or deletions.');
   if (receipt.skipped) parts.push(receipt.skipped + (receipt.skipped===1?' record skipped.':' records skipped.'));
   return parts.join(' ') || 'No changes were requested.';
@@ -166,6 +167,19 @@ export function formerLedgerTitle(item) {
 
 const recoveryMoney = new Intl.NumberFormat(undefined,{style:'currency',currency:'USD'});
 const money = cents => recoveryMoney.format(cents/100);
+
+export function removedImportReview(conflict) {
+  const entry=conflict.local;
+  const kind=entry?.kind==='income' ? 'deposit' : 'purchase';
+  const match=conflict.removalReview
+    ? 'Windows found a removed '+kind+' with the same original statement details.'
+    : 'The earlier removal changed. Windows currently reports no matching removed transaction.';
+  const amount=Number.isSafeInteger(entry?.amountCents) ? money(entry.amountCents) : '';
+  const date=validDate(entry?.date) ? new Date(entry.date+'T00:00:00Z').toLocaleDateString(undefined,{year:'numeric',month:'short',day:'numeric',timeZone:'UTC'}) : '';
+  return {match, title:entry?.label || 'Statement transaction', amount, date,
+    entryType:entry?.kind==='income'?'Income':'Expense', addLabel:'Add as separate '+kind};
+}
+
 const planAmounts = {
   monthlyIncomeCents:'Monthly income',monthlyExpenseCents:'Monthly expenses',startingCents:'Starting balance',
   cutCents:'Spending cut',contributionCents:'Monthly contribution',matchCents:'Monthly employer match',retirementCents:'Retirement balance',

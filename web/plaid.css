@@ -22,6 +22,14 @@
   display: grid;
   border-top: 1px solid var(--line, #d6ded5);
 }
+.plaid-review-change {
+  margin: 0;
+  padding: .65rem .8rem;
+  border-radius: 8px;
+  background: var(--warning-bg);
+  color: var(--warning-text);
+  line-height: 1.45;
+}
 .plaid-row {
   display: grid;
   grid-template-columns: 1.1rem minmax(0, 1fr) minmax(7rem, 11rem) max-content;

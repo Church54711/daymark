@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {backupDue,formerLedgerTitle,makeBackup,pairingLink,parsePairing,previewBackup,readBackup,recoveryExport,recoveryPreview,restoreOutcome,transactionCSV} from '../web/connections-data.js';
+import {backupDue,formerLedgerTitle,makeBackup,pairingLink,parsePairing,previewBackup,readBackup,recoveryExport,recoveryPreview,removedImportReview,restoreOutcome,transactionCSV} from '../web/connections-data.js';
 import qrCode from '../web/vendor/qrcode.js';
 
 const plan = {startingCents:-20, monthlyIncomeCents:100_000, monthlyExpenseCents:50_000,
@@ -140,6 +140,25 @@ test('automatic matches are distinct from confirmed writes and explicit conflict
   assert.equal(restoreOutcome(identical,'windows',true),'1 identical record was already on Windows.');
   const mixed={total:4,acknowledged:1,alreadyOnWindows:2,keptWindows:1};
   assert.equal(restoreOutcome(mixed,'android',true),'1 change confirmed on Windows. 2 identical records were already on Windows. You kept the Windows version for 1 change.');
+  const old={total:1,acknowledged:0,retainedOnWindows:1};
+  assert.equal(restoreOutcome(old,'android',true),'The Windows version was retained for 1 change. This older receipt records the outcome only.');
+});
+
+test('a held import describes the proposed row independently of the removed transaction',()=>{
+  const held={id:'entry:proposed',local:{...coffee,id:'proposed'},remote:null,version:0,removalHold:true,
+    removals:[{id:'different-removed-entry',version:4}],removalReview:'a3'.repeat(32)};
+  const review=removedImportReview(held);
+  assert.equal(review.title,'Coffee');
+  assert.match(review.amount,/4.90/);
+  assert.match(review.date,/2024/);
+  assert.equal(review.entryType,'Expense');
+  assert.equal(review.addLabel,'Add as separate purchase');
+  assert.match(review.match,/removed purchase with the same original statement details/);
+  assert.doesNotMatch(JSON.stringify(review),/different-removed-entry|entry:proposed|Deleted/);
+  const nowClear=removedImportReview({...held,local:{...coffee,kind:'income'},removalReview:'',removals:[]});
+  assert.equal(nowClear.entryType,'Income');
+  assert.equal(nowClear.addLabel,'Add as separate deposit');
+  assert.match(nowClear.match,/currently reports no matching removed transaction/);
 });
 
 test('former ledgers get human titles even if historic metadata only contains an address or machine ID',()=>{

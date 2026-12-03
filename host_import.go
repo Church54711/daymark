@@ -8,20 +8,22 @@ import (
 const maxImportBatch = 32
 
 type importReceipt struct {
-	ID       string `json:"id"`
-	Status   int    `json:"status"`
-	Version  int64  `json:"version"`
-	Deleted  bool   `json:"deleted,omitempty"`
-	Error    string `json:"error,omitempty"`
-	Existing bool   `json:"existing,omitempty"`
+	ID            string `json:"id"`
+	Status        int    `json:"status"`
+	Version       int64  `json:"version"`
+	Deleted       bool   `json:"deleted"`
+	RemovalReview string `json:"removalReview,omitempty"`
+	Error         string `json:"error,omitempty"`
+	Existing      bool   `json:"existing,omitempty"`
 }
 
 // Each entry is a create with baseVersion zero. Independent successes are
 // persisted together and returned only after the entire file is committed.
 func (h *financeHost) importEntries(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Entries     []ledgerEntry `json:"entries"`
-		MutationIDs []string      `json:"mutationIds,omitempty"`
+		Entries        []ledgerEntry `json:"entries"`
+		MutationIDs    []string      `json:"mutationIds,omitempty"`
+		RemovalReviews []string      `json:"removalReviews,omitempty"`
 	}
 	if !readHostJSON(w, r, &in) {
 		return
@@ -33,6 +35,10 @@ func (h *financeHost) importEntries(w http.ResponseWriter, r *http.Request) {
 	seen := make(map[string]bool, len(in.Entries))
 	if len(in.MutationIDs) > 0 && len(in.MutationIDs) != len(in.Entries) {
 		hostError(w, 400, "Supply one mutation ID per row.")
+		return
+	}
+	if in.RemovalReviews != nil && len(in.RemovalReviews) != len(in.Entries) {
+		hostError(w, 400, "Supply one removal review per row.")
 		return
 	}
 	for _, id := range in.MutationIDs {
@@ -53,6 +59,7 @@ func (h *financeHost) importEntries(w http.ResponseWriter, r *http.Request) {
 	d := h.store.data
 	receipts := make([]importReceipt, 0, len(in.Entries))
 	changed := false
+	var removals removalIndex
 	for i := range in.Entries {
 		entry := &in.Entries[i]
 		mutationID := ""
@@ -70,6 +77,20 @@ func (h *financeHost) importEntries(w http.ResponseWriter, r *http.Request) {
 				receipt.Existing = mutationID != "" && mutationID != rec.MutationID
 			}
 		} else {
+			if entry.isStatementEntry() {
+				if removals == nil {
+					removals = indexManualRemovals(d.Entries)
+				}
+				var approval string
+				if in.RemovalReviews != nil {
+					approval = in.RemovalReviews[i]
+				}
+				if needed := removals.requiredReview(*entry, approval); needed != "" {
+					receipt.Status, receipt.Version, receipt.Error, receipt.RemovalReview = 409, 0, removalReviewReason, needed
+					receipts = append(receipts, receipt)
+					continue
+				}
+			}
 			if !changed {
 				d.Entries = maps.Clone(d.Entries)
 				changed = true

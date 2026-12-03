@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {isDeepStrictEqual} from 'node:util';
+import {createHash} from 'node:crypto';
 import { LedgerClient, RequestError } from '../web/client.js';
 import {statementMatch} from '../web/statement-parser.js';
 
@@ -22,6 +23,14 @@ class MemoryStore {
 const sample = overrides => ({
   kind: 'expense', label: 'Milk tea', category: 'Food & drinks', date: '2026-11-23', amountCents: 625, ...overrides,
 });
+const reviewHash=pairs=>createHash('sha256').update(pairs.sort().join('\n')).digest('hex');
+function sameEntry(left,right) {
+  if (!left || !right) return false;
+  if (!left.statementMatch || !right.statementMatch) {
+    left={...left};right={...right};delete left.statementMatch;delete right.statementMatch;
+  }
+  return isDeepStrictEqual(left,right);
+}
 function fakeHost(hostId) {
   return { hostId, entries: new Map(), tombstones: new Map(), mutations:new Map(),undoTombstones:new Map(),deletedMatches:new Map(),plan: new LedgerClient().snapshot().plan, planVersion: 0 };
 }
@@ -44,16 +53,18 @@ function harness() {
     if (path === '/api/state') return structuredClone({
       hostId: h.hostId, plan: h.plan, planVersion: h.planVersion, entries: [...h.entries.values()],
       tombstones:Object.fromEntries(h.tombstones),undoTombstones:Object.fromEntries(h.undoTombstones),supportsRecovery:!controls.legacy,
-      ...(!controls.legacy?{deletedImportMatches:Object.fromEntries(h.deletedMatches),supportsPlanMutationIds:true}:{}),
+      ...(!controls.legacy?{deletedImportMatches:Object.fromEntries(h.deletedMatches),supportsPlanMutationIds:true,supportsRemovalReview:!controls.legacyReview}:{}),
     });
     if (path === '/api/import') {
       (controls.batchSizes ||= []).push(body.entries.length);
       if (controls.legacy) throw new RequestError(403,{error:'Desktop-only operation'});
       assert.ok(new TextEncoder().encode(JSON.stringify(body)).length <= 65536);
+      if(controls.legacyReview) assert.ok(!('removalReviews' in body));
       const receipts = [];
       for (const [i,entry] of body.entries.entries()) {
         try {
-          const reply = await send('PUT','/api/entries/'+entry.id,{entry,baseVersion:0,mutationId:body.mutationIds?.[i]});
+          const reply = await send('PUT','/api/entries/'+entry.id,{entry,baseVersion:0,mutationId:body.mutationIds?.[i],
+            ...(body.removalReviews?{removalReview:body.removalReviews[i]}:{})});
           receipts.push({id:entry.id,status:200,...reply});
         } catch (error) {
           if (error.status !== 409) throw error;
@@ -70,15 +81,26 @@ function harness() {
       h.planMutation=body.mutationId; h.plan = structuredClone(body.plan); return { version: ++h.planVersion };
     }
     assert.match(path, /^\/api\/(entries|restore)\//);
+    if(controls.beforeWrite && method==='PUT') {
+      const hook=controls.beforeWrite; delete controls.beforeWrite;await hook();
+    }
     const id = path.split('/').pop(), entry = h.entries.get(id);
     const tombstone = h.tombstones.get(id);
     let version = entry?.version || tombstone || 0;
     const matched=!!body.mutationId && body.mutationId===h.mutations.get(id);
     if (version === body.baseVersion + 1 && (!body.undoOf || matched) &&
-        (method === 'PUT' ? entry && isDeepStrictEqual({ ...body.entry, version },entry) : tombstone))
+        (method === 'PUT' ? sameEntry({ ...body.entry, version },entry) : tombstone))
       return { version, existing:!!body.mutationId && !matched };
     if (!!tombstone!==path.startsWith('/api/restore/') || version !== body.baseVersion ||
       ((body.undoOf || body.restoreOf) && (body.undoOf || body.restoreOf)!==h.mutations.get(id))) throw new RequestError(409, { error: 'newer entry', version, deleted: !!tombstone });
+    if(controls.legacyReview || controls.legacy) assert.ok(!('removalReview' in body));
+    else if(method==='PUT' && (!version || body.restoreOf) && (body.entry.statementMatch || /^(imp|plaid)-/.test(id))) {
+      const match=body.entry.statementMatch||await statementMatch(body.entry);
+      const pairs=[...h.deletedMatches].filter(([,v])=>v===match).map(([key])=>key+':'+h.tombstones.get(key));
+      const required=pairs.length?reviewHash(pairs):'';
+      if(required && required!==body.removalReview)
+        throw new RequestError(409,{error:'Review the manual deletion.',version,deleted:!!tombstone,removalReview:required});
+    }
     version++;
     h.mutations.set(id,body.mutationId);h.undoTombstones.delete(id);
     h.deletedMatches.delete(id);
@@ -254,10 +276,10 @@ test('batched creates enforce UTF-8 body cap and replay a lost acknowledgement w
   await c.importEntries(rows);
   h.controls.dropBatch = true;
   await c.sync(); assert.equal(c.snapshot().pending,20);
-  assert.equal(c.snapshot().status,'offline'); assert.equal(h.hosts[h.a].entries.size,8);
+  assert.equal(c.snapshot().status,'offline'); assert.equal(h.hosts[h.a].entries.size,7);
   const next=h.create(); await next.init(); await next.sync();
   assert.equal(h.hosts[h.a].entries.size,20); assert.equal(next.snapshot().pending,0);
-  assert.deepEqual(h.controls.batchSizes,[8,8,8,4]);
+  assert.deepEqual(h.controls.batchSizes,[7,7,7,6]);
 });
 
 test('a legacy paired host falls back to individual creates without dropping later edits', async () => {
@@ -274,7 +296,7 @@ test('mixed batch receipts persist successes while independently resolving a tom
   await h.send('PUT','/api/entries/'+a.id,{entry:a,baseVersion:0});
   await h.send('DELETE','/api/entries/'+a.id,{baseVersion:1});
   await h.send('PUT','/api/entries/'+b.id,{entry:{...b,label:'Remote item'},baseVersion:0});
-  await c.importEntries([a,b,sample({id:'new-row'})]);await c.sync();
+  await c.importEntries([a,b,sample({id:'new-row',amountCents:500})]);await c.sync();
   const state=c.snapshot();
   assert.equal(state.pending,2);assert.equal(state.conflicts.length,2);assert.equal(state.status,'conflict');
   assert.equal(h.hosts[h.a].entries.get('new-row').version,1);assert.ok(!h.hosts[h.a].entries.has(a.id));
@@ -452,13 +474,13 @@ test('pre-upgrade workspaces survive migration: known same identity keeps its sc
 test('preview deletion flags agree with the atomic importer for manual and undo tombstones, including offline operations',async()=>{
   const h=harness(),c=h.create();await c.init();await c.pair({fingerprint:h.a});
   const manual=await c.saveEntry(sample({id:'manual-delete'}));await c.sync();
-  await c.importEntries([sample({id:'undone'})],{name:'test.csv'});await c.sync();
+  await c.importEntries([sample({id:'undone',amountCents:500})],{name:'test.csv'});await c.sync();
   await c.deleteEntry(manual.id,1);await c.undoLastImport(c.snapshot().lastImport.id);
   for (const settle of [false,true]) {
     if(settle)await c.sync();
     assert.deepEqual(c.snapshot().manuallyDeletedIds,['manual-delete']);assert.deepEqual(c.snapshot().undoRestorableIds,{undone:2});
   }
-  assert.equal(await c.importEntries([sample({id:'manual-delete'}),sample({id:'undone'})]),1);
+  assert.equal(await c.importEntries([sample({id:'manual-delete'}),sample({id:'undone',amountCents:500})]),1);
   await c.sync();assert.deepEqual(c.snapshot().manuallyDeletedIds,['manual-delete']);assert.deepEqual(c.snapshot().undoRestorableIds,{});
 });
 
@@ -569,4 +591,128 @@ test('an old backup restored offline retains the manual tombstone fingerprint ac
   await c.saveEntry(edit);await c.deleteEntry(source.id,4);
   assert.equal(c.snapshot().deletedImportMatches[source.id],match);
   await c.sync();assert.equal(c.snapshot().deletedImportMatches[source.id],match);
+});
+
+async function createManual(h,id,overrides={}) {
+  const entry=sample({id,...overrides});
+  await h.send('PUT','/api/entries/'+id,{entry,baseVersion:0});
+  return entry;
+}
+
+test('offline batch checkpoints each row, hides a rejected expense, and durably skips it without touching its sibling',async()=>{
+  const h=harness(),c=h.create();await c.init();await c.pair({fingerprint:h.a});
+  const source=await createManual(h,'manual-A',{amountCents:1234});await c.sync();
+  h.controls.offline=true;
+  const candidate={...source,id:'imp-held'},sibling=sample({id:'imp-sibling',amountCents:784});
+  await c.importEntries([candidate,sibling],{name:'May.csv',manualDeletionMatches:{},manualDeletionVersions:{}});
+  const manifest=c.snapshot().lastImport.id;
+  const next=h.create();await next.init();
+  h.controls.offline=false;
+  h.controls.beforeWrite=()=>h.send('DELETE','/api/entries/'+source.id,{baseVersion:1});
+  await next.sync();
+  assert.deepEqual(next.snapshot().entries.map(e=>e.id),[sibling.id]);
+  assert.deepEqual(h.controls.batchSizes,[2]);assert.equal(next.snapshot().lastImport.saved,1);
+  const conflict=next.snapshot().conflicts[0];
+  assert.equal(conflict.id,'entry:'+candidate.id);assert.equal(conflict.removalHold,true);
+  assert.equal(conflict.local.amountCents,1234);assert.equal(conflict.deleted,false);
+  assert.equal(conflict.removalReview,reviewHash(['manual-A:2']));assert.deepEqual(conflict.removals,[{id:source.id,version:2}]);
+  const reopened=h.create();await reopened.init();
+  assert.equal(reopened.snapshot().lastImport.conflicts,1);assert.equal(reopened.snapshot().pending,1);
+  await assert.rejects(reopened.resolveConflict(conflict.id,'remote',conflict.version),/changed/);
+  await reopened.resolveConflict(conflict.id,'remote',conflict.version,conflict.removalReview);await reopened.sync();
+  assert.equal(reopened.snapshot().lastImport.skipped,1);assert.equal(reopened.snapshot().pending,0);
+  assert.deepEqual(await reopened.undoLastImport(manifest),{removed:1,skipped:1});
+  await reopened.sync();assert.equal(h.hosts[h.a].entries.size,0);
+  assert.equal(h.hosts[h.a].tombstones.has(candidate.id),false);assert.equal(h.hosts[h.a].tombstones.get(source.id),2);
+});
+
+test('single-row decisions bind to all reviewed versions, replay exactly once, and preserve statement undo ownership',async()=>{
+  const h=harness(),c=h.create();await c.init();await c.pair({fingerprint:h.a});
+  for(const id of ['first','second','third']) await createManual(h,id);
+  await h.send('DELETE','/api/entries/first',{baseVersion:1});await c.sync();
+  const review=c.snapshot(),candidate=sample({id:'imp-single'});
+  await c.importEntries([candidate],{name:'Single.csv',manualDeletionMatches:review.deletedImportMatches,manualDeletionVersions:review.tombstones});
+  const queued=(await c.exportRecovery(c.scope)).pendingOperations[0];
+  assert.equal(queued.removalReview,reviewHash(['first:2']));
+  h.controls.beforeWrite=()=>h.send('DELETE','/api/entries/second',{baseVersion:1});await c.sync();
+  const original=c.snapshot().conflicts[0];assert.equal(original.removalReview,reviewHash(['first:2','second:2']));
+  await c.resolveConflict(original.id,'local',original.version,original.removalReview);
+  h.controls.beforeWrite=()=>h.send('DELETE','/api/entries/third',{baseVersion:1});await c.sync();
+  const latest=c.snapshot().conflicts[0];
+  assert.equal(latest.removalReview,reviewHash(['first:2','second:2','third:2']));assert.deepEqual(c.snapshot().entries,[]);
+  await assert.rejects(c.resolveConflict(latest.id,'local',latest.version,original.removalReview),/removals changed/);
+  await c.resolveConflict(latest.id,'local',latest.version,latest.removalReview);
+  h.controls.dropReply=true;await c.sync();assert.equal(c.snapshot().pending,1);
+  const reopened=h.create();await reopened.init();await reopened.sync();
+  assert.equal(h.hosts[h.a].mutations.get(candidate.id),queued.opId);
+  assert.equal(h.hosts[h.a].entries.get(candidate.id).version,1);assert.equal(reopened.snapshot().lastImport.saved,1);
+  await reopened.undoLastImport(reopened.snapshot().lastImport.id);await reopened.sync();
+  assert.equal(reopened.snapshot().lastImport.undone,1);assert.equal(h.hosts[h.a].tombstones.get(candidate.id),2);
+});
+
+test('a legacy reviewed queue checks current removals before fallback, preserves dependent edits, and leaves ordinary manual spending available',async()=>{
+  const h=harness(),c=h.create();h.controls.legacyReview=true;await c.init();await c.pair({fingerprint:h.a});
+  const row=await createManual(h,'original');await c.sync();
+  const candidate={...row,id:'imp-pre-upgrade'};
+  await c.importEntries([candidate],{name:'Legacy.csv'});
+  const old=h.store.values.get(c.scope).queue[0];
+  delete old.removalReview;delete old.value.statementMatch;
+  await c.refreshCache();
+  await c.saveEntry({...c.snapshot().entries.find(e=>e.id===candidate.id),label:'My edited merchant',amountCents:1200});
+  await c.saveEntry(sample({id:'deliberate-manual'}));
+  await h.send('DELETE','/api/entries/'+row.id,{baseVersion:1});
+  const n=h.create();await n.init();await n.sync();
+  const held=n.snapshot().conflicts[0];
+  assert.equal(held.removalHold,true);assert.equal(held.local.label,'My edited merchant');
+  assert.equal(held.local.amountCents,1200);assert.deepEqual(n.snapshot().entries.map(e=>e.id),['deliberate-manual']);
+  await n.resolveConflict(held.id,'local',held.version,held.removalReview);await n.sync();
+  const accepted=h.hosts[h.a].entries.get(candidate.id);
+  assert.equal(accepted.version,2);assert.equal(accepted.amountCents,1200);
+  assert.deepEqual(await n.undoLastImport(n.snapshot().lastImport.id),{removed:0,skipped:1});
+  assert.equal(n.snapshot().lastImport.eligible,0);assert.equal(h.hosts[h.a].entries.has(candidate.id),true);
+});
+
+test('preview guard rejects a tombstone that changed version or disappeared, and conditionally restores undone IDs through review',async()=>{
+  const h=harness(),c=h.create();await c.init();await c.pair({fingerprint:h.a});
+  const candidate=sample({id:'imp-reviewed-undo'});
+  await c.importEntries([candidate],{name:'Undo.csv'});await c.sync();
+  await c.undoLastImport(c.snapshot().lastImport.id);await c.sync();
+  const removed=await createManual(h,'manual-match');await h.send('DELETE','/api/entries/manual-match',{baseVersion:1});await c.sync();
+  const options={name:'Undo.csv',manualDeletionMatches:c.snapshot().deletedImportMatches,manualDeletionVersions:c.snapshot().tombstones};
+  await h.send('PUT','/api/restore/manual-match',{entry:removed,baseVersion:2});await c.sync();
+  await assert.rejects(c.importEntries([candidate],options),e=>e.code==='IMPORT_DELETIONS_CHANGED');
+  await h.send('DELETE','/api/entries/manual-match',{baseVersion:3});await c.sync();
+  await assert.rejects(c.importEntries([candidate],options),e=>e.code==='IMPORT_DELETIONS_CHANGED');
+  // A previous app's queue has no proof the new removal was reviewed.
+  await c.importEntries([candidate],{name:'Undo.csv'});
+  const before=(await c.exportRecovery(c.scope)).pendingOperations[0];
+  assert.equal(before.operation,'restore');assert.ok(before.restoreOf);
+  await c.sync();const held=c.snapshot().conflicts[0];
+  assert.equal(held.deleted,true);assert.equal(held.version,2);assert.equal(held.removalReview,reviewHash(['manual-match:4']));
+  await c.resolveConflict(held.id,'local',held.version,held.removalReview);await c.sync();
+  assert.equal(h.hosts[h.a].entries.get(candidate.id).version,3);assert.equal(h.hosts[h.a].mutations.get(candidate.id),before.opId);
+  assert.equal(c.snapshot().lastImport.saved,1);assert.equal(c.snapshot().lastImport.eligible,1);
+});
+
+test('historical ambiguous Windows restore outcomes have a neutral label after reload',async()=>{
+  const h=harness(),c=h.create();await c.init();
+  const receipt=await c.restoreBackup([sample({id:'old-kept'})]);
+  const record=h.store.values.get(c.scope).restoreReceipts[receipt.id];
+  record.items[0].state='keptWindows';delete record.items[0].explicitWindowsChoice;
+  const reopened=h.create();await reopened.init();
+  assert.equal(reopened.snapshot().lastRestore.keptWindows,0);
+  assert.equal(reopened.snapshot().lastRestore.retainedOnWindows,1);
+  assert.equal(reopened.snapshot().lastRestore.items[0].state,'retainedOnWindows');
+});
+
+test('an exact statement ID removed on Windows cannot be converted into a new purchase during conflict resolution',async()=>{
+  const h=harness(),c=h.create();await c.init();await c.pair({fingerprint:h.a});
+  const candidate=sample({id:'imp-same-id'});
+  await c.importEntries([candidate],{name:'Old queue.csv'});
+  await createManual(h,candidate.id);await h.send('DELETE','/api/entries/'+candidate.id,{baseVersion:1});
+  await c.sync();const conflict=c.snapshot().conflicts[0];assert.equal(conflict.deleted,true);
+  await assert.rejects(c.resolveConflict(conflict.id,'local',conflict.version),/exact statement row was removed/);
+  await c.resolveConflict(conflict.id,'remote',conflict.version);await c.sync();
+  assert.equal(c.snapshot().lastImport.skipped,1);assert.equal(c.snapshot().entries.length,0);
+  assert.equal(h.hosts[h.a].entries.size,0);assert.equal(h.hosts[h.a].tombstones.get(candidate.id),2);
 });

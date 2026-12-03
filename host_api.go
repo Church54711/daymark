@@ -246,6 +246,7 @@ func (h *financeHost) state(w http.ResponseWriter, device bool) {
 	result := map[string]any{"hostId": d.HostID, "entries": entries, "plan": d.Plan, "planVersion": d.PlanVersion, "tombstones": tombstones, "supportsRecovery": true}
 	result["undoTombstones"] = undoTombstones
 	result["deletedImportMatches"] = deletedImportMatches
+	result["supportsRemovalReview"] = true
 	result["supportsPlanMutationIds"] = true
 	if device {
 		result["discovery"] = h.syncService.discovery()
@@ -269,11 +270,12 @@ func (h *financeHost) changeEntry(w http.ResponseWriter, r *http.Request, id str
 		return
 	}
 	var in struct {
-		Entry      *ledgerEntry `json:"entry"`
-		Base       *int64       `json:"baseVersion"`
-		MutationID string       `json:"mutationId,omitempty"`
-		UndoOf     string       `json:"undoOf,omitempty"`
-		RestoreOf  string       `json:"restoreOf,omitempty"`
+		Entry         *ledgerEntry `json:"entry"`
+		Base          *int64       `json:"baseVersion"`
+		MutationID    string       `json:"mutationId,omitempty"`
+		UndoOf        string       `json:"undoOf,omitempty"`
+		RestoreOf     string       `json:"restoreOf,omitempty"`
+		RemovalReview string       `json:"removalReview,omitempty"`
 	}
 	if !readHostJSON(w, r, &in) {
 		return
@@ -322,13 +324,21 @@ func (h *financeHost) changeEntry(w http.ResponseWriter, r *http.Request, id str
 		return
 	}
 	isDeleted := exists && rec.Entry == nil
-	if *in.Base != rec.Version || restore != isDeleted || (in.UndoOf != "" && rec.MutationID != in.UndoOf) || (in.RestoreOf != "" && rec.MutationID != in.RestoreOf) {
+	if *in.Base != rec.Version || restore != isDeleted || (in.UndoOf != "" && rec.MutationID != in.UndoOf) || (in.RestoreOf != "" && (!rec.UndoDeletion || rec.MutationID != in.RestoreOf)) {
 		versionConflict(w, rec.Version, exists && rec.Entry == nil)
 		return
 	}
 	if !exists && in.Entry == nil {
 		hostError(w, 404, "Entry not found.")
 		return
+	}
+	// A same-ID backup restore already explicitly identified its tombstone.
+	// Reimporting an undone statement still has to respect unrelated removals.
+	if in.Entry != nil && ((!exists && in.Entry.isStatementEntry()) || in.RestoreOf != "") {
+		if needed := indexManualRemovals(d.Entries).requiredReview(*in.Entry, in.RemovalReview); needed != "" {
+			sendJSON(w, 409, map[string]any{"error": removalReviewReason, "version": rec.Version, "deleted": isDeleted, "removalReview": needed})
+			return
+		}
 	}
 	v := rec.Version + 1
 	next := entryRecord{Entry: in.Entry, Version: v, MutationID: in.MutationID, UndoDeletion: in.UndoOf != ""}

@@ -212,7 +212,7 @@
   font-size: 0.79rem;
 }
 .imp-list {
-  border-block: 1px solid var(--imp-line);
+  border-top: 1px solid var(--imp-line);
 }
 .imp-row + .imp-row {
   border-top: 1px solid var(--imp-line);
@@ -356,7 +356,8 @@
     gap: 0.5rem;
   }
   .imp-actions .imp-btn {
-    flex: 1;
+    flex: 1 0 auto;
+    padding-inline: 0.6rem;
   }
   .imp-actions {
     align-items: stretch;

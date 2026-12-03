@@ -92,7 +92,7 @@ dialog::backdrop { background:rgb(14 24 19 / .53); }
 h1 { font-size:clamp(2.53rem,calc(3.4vw * var(--text-factor)),3.47rem); }
 .primary-nav a,.page-head p,.empty-ring-wrap h3,.empty-activity h3,.insight h3,.category-detail li { font-size:.933rem; }
 .bread,.period-line,.segmented button,.hero-label,.hero-sample,.sample-note,.donut-center small { font-size:.8rem; }
-.sync-pill,.rail-footer small,.more-categories summary { font-size:.75rem; }
+.sync-pill,.more-categories summary { font-size:.75rem; }
 .rail-footer b,.page-actions button,.primary,.secondary,.danger-solid,.hero-button,.inline-link,.text-button,.entry-form label,
 .empty-ring-wrap p,.empty-activity p,.insight p,.sample-invite,.form-error,#notice,.legend-row,.metric-label,.entry-money,.entry-name b { font-size:.867rem; }
 .workspace-mark { font-size:1.4rem; }

@@ -10,11 +10,11 @@ Daymark is a private USD spending journal for Tina. The Windows app and Android 
 4. In **Planner**, enter a dated savings balance, monthly take-home income and typical expenses. A weekly or monthly cutback shows the effect on December 31. **Retirement** models monthly deposits and compound growth at the rate you enter. A 401(k) can include a monthly employer contribution. The projections omit taxes, fees, statutory limits and inflation.
 5. Use **Planner → Monthly budgets** to set monthly limits for categories such as coffee or groceries. **Activity → Monthly regulars** remembers recurring payments and lets you record each one when it happens. You can name your own categories.
 
-For overlapping statements, Daymark remembers a fingerprint when you remove a purchase. If you previously used a development build, deletions already saved by that build may have only an exact-file identifier. Review overlapping exports from that period individually.
+For overlapping statements, Daymark remembers a fingerprint when you remove a purchase. Windows checks again when an offline phone reconnects. If a queued import matches a purchase removed since the phone reviewed the file, open **Connections → Changes to review** to skip the import or add it as a separate purchase. Other purchases can still sync. If you previously used a development build, deletions already saved by that build may have only an exact-file identifier. Review overlapping exports from that period individually.
 
 ## Sync a phone at home
 
-Install `dist/Daymark-Android.apk` on Android 8 or later with a current Android System WebView. The phone can start its own ledger offline. Updates use the same Android signing identity.
+Install `dist/Daymark-Android.apk` on Android 8 or later with a current Android System WebView. The phone can start its own ledger offline. To update, replace the Windows executable in its existing folder and install the new APK over the old one. The two builds are released together and Android updates use the same signing identity.
 
 Connect the PC and phone to the same trusted home network. In Windows, open **Connections → Enable phone sync → Enable and pair**. Scan the QR with the phone’s camera or copy its pairing link into **Connections** on Android. Confirm on the phone. The code is single-use and expires in ten minutes. The phone verifies the PC’s certificate fingerprint before sending its device credential.
 

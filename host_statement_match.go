@@ -1,6 +1,7 @@
 package main
 
 import (
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -33,4 +34,35 @@ func (e ledgerEntry) samePayload(other ledgerEntry) bool {
 
 func importedEntryID(id string) bool {
 	return strings.HasPrefix(id, "imp-") || strings.HasPrefix(id, "plaid-")
+}
+
+func (e ledgerEntry) isStatementEntry() bool { return e.StatementMatch != "" || importedEntryID(e.ID) }
+
+const removalReviewReason = "A matching transaction was manually deleted. Review the removal before adding this statement row."
+
+// This index only lives for one locked write request. An approval describes
+// the exact set of deleted IDs and versions the person actually reviewed.
+type removalIndex map[string][]string
+
+func indexManualRemovals(records map[string]entryRecord) removalIndex {
+	index := removalIndex{}
+	for id, rec := range records {
+		if rec.Entry == nil && !rec.UndoDeletion && rec.DeletedImportMatch != "" {
+			index[rec.DeletedImportMatch] = append(index[rec.DeletedImportMatch], id+":"+strconv.FormatInt(rec.Version, 10))
+		}
+	}
+	return index
+}
+
+func (index removalIndex) requiredReview(e ledgerEntry, approval string) string {
+	matches := index[e.sourceMatch()]
+	if len(matches) == 0 {
+		return ""
+	}
+	sort.Strings(matches)
+	current := tokenDigest(strings.Join(matches, "\n"))
+	if approval == current {
+		return ""
+	}
+	return current
 }

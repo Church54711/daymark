@@ -1,4 +1,4 @@
-import {backupDue, computerAddress, formerLedgerTitle, makeBackup, pairingLink, parsePairing, previewBackup, readBackup, recoveryExport, recoveryPreview, restoreOutcome, transactionCSV} from './connections-data.js';
+import {backupDue, computerAddress, formerLedgerTitle, makeBackup, pairingLink, parsePairing, previewBackup, readBackup, recoveryExport, recoveryPreview, removedImportReview, restoreOutcome, transactionCSV} from './connections-data.js';
 
 const icons = {
   devices: '<rect x="2" y="4" width="15" height="12" rx="2"/><path d="M5 20h8m-4-4v4"/><rect x="15" y="10" width="7" height="11" rx="1.5"/>',
@@ -318,9 +318,9 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
   const receiptDetails = button('View restore details',()=>{
     const receipt=client.snapshot().lastRestore;
     if (!receipt) return;
-    const labels={queued:'Waiting',acknowledged:'Confirmed on Windows',alreadyOnWindows:'Already on Windows (identical)',conflicts:'Needs review',keptWindows:'You kept the Windows version',changed:'Superseded by a later change'};
+    const labels={queued:'Waiting',acknowledged:'Confirmed on Windows',alreadyOnWindows:'Already on Windows (identical)',conflicts:'Needs review',keptWindows:'You kept the Windows version',retainedOnWindows:'Windows version retained (older receipt)',changed:'Superseded by a later change'};
     const items=el('ul','cx-receipt-items');
-    const priority={conflicts:0,keptWindows:1,changed:2,queued:3,acknowledged:4,alreadyOnWindows:5};
+    const priority={conflicts:0,keptWindows:1,retainedOnWindows:1,changed:2,queued:3,acknowledged:4,alreadyOnWindows:5};
     const ordered=[...(receipt.items || [])].sort((a,b)=>(priority[a.state]??0)-(priority[b.state]??0));
     let index=0;
     const more=button('Show more changes',appendPage,'cx-subtle');
@@ -462,6 +462,47 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
     }
   }
   const conflicts = el('section','cx-card cx-conflicts');
+  const isImportReview = c => c.removalHold === true || typeof c.removalReview === 'string';
+  function reviewRemovedImport(c) {
+    const scope=client.snapshot().workspaceId;
+    const review=removedImportReview(c);
+    const card=group('cx-proposed-entry',el('h3',null,'Proposed transaction'),el('strong',null,review.title));
+    const facts=el('dl');
+    for (const [name,value] of [['Date',review.date],['Amount',review.amount],['Type',review.entryType]]) {
+      if (value) facts.append(el('dt',null,name),el('dd',null,value));
+    }
+    card.append(facts);
+    const skip=button('Skip this import',()=>decide('remote'),'cx-primary');
+    const add=button(review.addLabel,()=>decide('local'));
+    add.disabled=!c.local;
+    let submitting=false;
+    async function decide(choice) {
+      if (submitting) return;
+      submitting=true;
+      skip.disabled=add.disabled=true;
+      try {
+        const snapshot=client.snapshot();
+        if (snapshot.workspaceId!==scope) throw Error('The active ledger changed. Reopen Connections to review its waiting changes.');
+        const latest=snapshot.conflicts.find(row=>row.id===c.id);
+        if (!latest) { closeDialog(); toast('This statement row has already been reviewed.'); return; }
+        if (!isImportReview(latest) || latest.version!==c.version || latest.removalReview!==c.removalReview) {
+          if (isImportReview(latest)) reviewRemovedImport(latest); else compareConflict(latest);
+          toast('This match changed. Review the updated details.');
+          return;
+        }
+        await client.resolveConflict(c.id,choice,c.version,c.removalReview);
+        closeDialog();
+        toast(choice==='remote'?'Statement row skipped.':'Separate transaction queued for Windows.');
+      } finally {
+        submitting=false;
+        skip.disabled=false;
+        add.disabled=!c.local;
+      }
+    }
+    dialog('Review statement match',panel(para(review.match),card,
+      para('Your choice applies to this row. Skip it to keep it out of your ledger, or add it if it represents a separate payment.'),
+      actions(skip,add)));
+  }
   function compareConflict(c) {
     const heads = c.kind === 'plan' ? ['Plan on this device','Plan on Windows'] : ['This device','Windows ledger'];
     function values(obj) {
@@ -493,8 +534,17 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
     conflicts.hidden = !list.length;
     conflicts.replaceChildren();
     if (!list.length) return;
-    conflicts.append(group('cx-section-head',icon('alert'),el('h2',null,'Changes to review')),para('These records changed in two places. Choose the version you want to keep.'));
-    for (const c of list) conflicts.append(group('cx-row',el('strong',null,c.label || 'Savings plan'),button('Compare',()=>compareConflict(c))));
+    const hasImport=list.some(isImportReview);
+    const description=hasImport?'Review each waiting change. Statement rows held for a decision are excluded from your totals.':'These records changed in two places. Choose the version you want to keep.';
+    conflicts.append(group('cx-section-head',icon('alert'),el('h2',null,'Changes to review')),para(description));
+    for (const c of list) {
+      if (isImportReview(c)) {
+        const copy=group('cx-device-copy',el('strong',null,c.local?.label || 'Statement transaction'),el('small',null,'Statement import'));
+        conflicts.append(group('cx-row',copy,button('Review import',()=>reviewRemovedImport(c))));
+      } else {
+        conflicts.append(group('cx-row',el('strong',null,c.label || 'Savings plan'),button('Compare',()=>compareConflict(c))));
+      }
+    }
   }
   let conflictKey;
   function paint(state) {

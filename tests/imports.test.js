@@ -4,7 +4,7 @@ import {bulkSelectable,categoryHistory,copyMapping,layoutSignature,parseMoney,pa
 import {receiptStatus} from '../web/imports.js';
 import {reviewPlaidRows} from '../web/plaid.js';
 import {createHash} from 'node:crypto';
-import {deletionMatches,digest,statementMatch} from '../web/statement-parser.js';
+import {captureDeletionReview,deletionApprovalTokens,deletionMatches,digest,retainReviewedRow,statementMatch} from '../web/statement-parser.js';
 
 test('CSV preamble, delimiter detection, multiline quoting, and exact money cents',()=>{
   const table = parseCSV('\uFEFFChecking 1234\r\nDate;Description;Amount\r\n12/01/2026;"A, ""tea""\r\nshop";"($1,014.09)"\r\n');
@@ -180,7 +180,7 @@ test('file and Plaid previews skip manual deletions and conflicts, and offer an 
   const [removed,blocked,undone]=first;
   const state = {manuallyDeletedIds:[removed.id],blockedEntryIds:[blocked.id],undoRestorableIds:{[undone.id]:2}};
   const file = await prepareImport(records,[],'same file',state);
-  const bank = reviewPlaidRows(first,[],state);
+  const bank = await reviewPlaidRows(first,[],state);
   for (const group of [file,bank]) {
     assert.equal(group[0].selected,false);assert.equal(group[0].removed,true);
     assert.equal(group[1].selected,false);assert.equal(group[1].blocked,true);
@@ -205,7 +205,7 @@ test('source fingerprints use the host format, preserve non-ASCII letters and sp
   const corrected = await deletionMatches({pendingDeletedEntries:[edited]});
   assert.equal(corrected[source.id],await statementMatch(expense));
   const [overlap]=await prepareImport(readRows('Date,Description,Amount\n'+date+',tea room,-4.70'),[],'B',{
-    manuallyDeletedIds:[source.id],pendingDeletedEntries:[edited]
+    manuallyDeletedIds:[source.id],pendingDeletedEntries:[edited],tombstones:{[source.id]:2}
   });
   assert.notEqual(overlap.id,source.id);
   assert.ok(overlap.possibleRemoval && !overlap.selected && !bulkSelectable(overlap));
@@ -248,7 +248,7 @@ test('missing scope or reference, generic account names, and masked account numb
 test('one prior manual deletion does not suppress every identical purchase or double-count exact or undoable rows',async()=>{
   const rows=readRows('Date,Description,Amount\n'+Array(4).fill(date+',Tea room,-4.70').join('\n'));
   const originals=await prepareImport(rows,[],'A'), [a,b,c]=originals;
-  const states={manuallyDeletedIds:[a.id],deletedImportMatches:{[a.id]:a.statementMatch},undoRestorableIds:{[c.id]:2}};
+  const states={manuallyDeletedIds:[a.id],deletedImportMatches:{[a.id]:a.statementMatch},undoRestorableIds:{[c.id]:2},tombstones:{[a.id]:2,[c.id]:2}};
   const same=await prepareImport(rows,[b],'A',states);
   assert.deepEqual(same.map(r=>[r.removed,r.already,r.possibleRemoval,r.selected]),[
     [true,false,false,false],[false,true,false,false],[false,false,false,true],[false,false,false,true]
@@ -280,4 +280,52 @@ test('plain card payment at a merchant is eligible while a credit-card repayment
   const rows=readRows('Date,Description,Amount,Type\n'+date+',Tea room,-4.70,Card Payment\n'+date+',Card balance,-35.00,Credit Card Payment');
   const [purchase,payment]=await prepareImport(rows,[],'card');
   assert.ok(purchase.selected && !purchase.transfer);assert.ok(!payment.selected && payment.transfer);
+});
+
+test('review tokens use the full sorted ASCII id:version set and omit incomplete signatures',async()=>{
+  const hash=await statementMatch(expense), other=await statementMatch({...expense,label:'Grocer'});
+  const matches={z:hash,a:hash,A:hash,tx_other:other}, versions={a:3,A:2,z:11,tx_other:4};
+  const tokens=await deletionApprovalTokens(matches,versions);
+  assert.equal(tokens.get(hash),createHash('sha256').update('A:2\na:3\nz:11').digest('hex'));
+  assert.equal(tokens.get(other),await digest('tx_other:4'));
+  assert.equal((await deletionApprovalTokens({},{})).size,0);
+  for(const invalid of [undefined,0,-1,1.5,'2',Infinity]){
+    const partial=await deletionApprovalTokens(matches,{...versions,A:invalid});
+    assert.ok(!partial.has(hash));assert.ok(partial.has(other));
+  }
+  assert.notEqual((await deletionApprovalTokens(matches,{...versions,A:4})).get(hash),tokens.get(hash));
+  assert.notEqual((await deletionApprovalTokens({a:hash,z:hash},versions)).get(hash),tokens.get(hash));
+});
+
+test('preview snapshots stay frozen, including pending-deletion versions and exclusion of a reversed removal',async()=>{
+  const hash=await statementMatch(expense);
+  const state={tombstones:{one:2,two:3,undone:2},deletedImportMatches:{one:hash,undone:hash},undoRestorableIds:{undone:2},
+    pendingDeletedEntries:[{...expense,id:'two'}]};
+  const captured=await captureDeletionReview(state);
+  state.tombstones.one=4;delete state.tombstones.two;state.deletedImportMatches.one='e'.repeat(64);
+  assert.equal(captured.manualDeletionVersions.one,2);
+  assert.deepEqual(Object.keys(captured.manualDeletionMatches).sort(),['one','two']);
+  assert.equal(captured.approvalTokens.get(hash),await digest('one:2\ntwo:3'));
+});
+
+test('changed removal versions invalidate individual and surplus selections; unchecked rows never become approved by refresh',async()=>{
+  const rows=readRows('Date,Description,Amount\n'+Array(3).fill(date+',Tea room,-4.70').join('\n'));
+  const match=await statementMatch(expense);
+  const make=version=>prepareImport(rows,[],'overlap',{deletedImportMatches:{earlier:match},tombstones:{earlier:version}});
+  const preview=await make(2);
+  assert.deepEqual(preview.map(r=>r.selected),[false,true,true]); // one removal accounts for only one line
+  preview[0].selected=true;
+  preview[1].selected=false;
+  preview[2].category='Gifts';
+  const updated=await make(4);
+  updated.forEach((row,i)=>retainReviewedRow(row,preview[i]));
+  assert.deepEqual(updated.map(r=>r.selected),[false,false,false]);
+  assert.ok(updated.every(row=>row.removalReviewChanged && !bulkSelectable(row)));
+  assert.ok(updated.every(row=>row.previewDeletionToken===updated[0].previewDeletionToken));
+  assert.notEqual(preview[0].previewDeletionToken,updated[0].previewDeletionToken);
+  assert.equal(updated[2].category,'Gifts');
+  updated[2].selected=true; // an individual choice only applies to this reviewed set
+  const incomplete=await make(undefined);
+  incomplete.forEach((row,i)=>retainReviewedRow(row,updated[i]));
+  assert.ok(incomplete.every(row=>row.missingRemovalVersion && !row.selected));
 });

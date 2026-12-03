@@ -77,7 +77,7 @@ function spending(rows, excludeHousing) {
     total = groups.reduce((a, g) => a + g[1], 0);
   const center =
     '<div class="donut-center"><small>' +
-    (excludeHousing ? "Other spending" : "Total spent") +
+    (excludeHousing ? "Without housing" : "Total spent") +
     "</small><strong>" +
     money(total) +
     "</strong></div>";

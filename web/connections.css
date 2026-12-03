@@ -412,6 +412,33 @@
 .cx-version .cx-btn {
   margin-top: auto;
 }
+.cx-proposed-entry {
+  display:grid;
+  gap:.45rem;
+  min-width:0;
+  padding:1rem;
+  border:1px solid var(--line);
+  border-radius:.7rem;
+  background:var(--surface-sunken);
+  color:var(--ink);
+  overflow-wrap:anywhere;
+}
+.cx-proposed-entry h3 {
+  margin:0;
+  color:var(--muted);
+  font-size:.84rem;
+  font-weight:600;
+}
+.cx-proposed-entry strong { font-size:1.05rem; }
+.cx-proposed-entry dl {
+  display:grid;
+  grid-template-columns:max-content minmax(0,1fr);
+  gap:.25rem .9rem;
+  margin:.15rem 0 0;
+  font-size:.9rem;
+}
+.cx-proposed-entry dt { color:var(--muted); }
+.cx-proposed-entry dd { margin:0; font-variant-numeric:tabular-nums; }
 .cx-diff {
   margin: 0;
   overflow-wrap: anywhere;

@@ -372,7 +372,8 @@ export function copyMapping(mapping, columnCount) {
 }
 
 export function bulkSelectable(row) {
-  return !row.already && !row.possible && !row.transfer && !row.removed && !row.blocked && !row.possibleRemoval && !row.ambiguousId;
+  return !row.already && !row.possible && !row.transfer && !row.removed && !row.blocked &&
+    !row.possibleRemoval && !row.ambiguousId && !row.removalReviewChanged && !row.missingRemovalVersion;
 }
 
 const merchantKey = label => label.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
@@ -413,6 +414,32 @@ export async function deletionMatches({deletedImportMatches={},pendingDeletedEnt
   return matches;
 }
 
+// A token covers the entire set of known manual deletions for one original
+// statement fingerprint. The Windows host uses the same sorted ASCII bytes.
+export async function deletionApprovalTokens(matches,versions={}) {
+  const groups = new Map(), incomplete = new Set();
+  for (const [id,match] of Object.entries(matches)) {
+    if (!/^[a-f0-9]{64}$/.test(match)) continue;
+    const version = versions[id];
+    if (!/^[a-zA-Z0-9_-]{1,80}$/.test(id) || !Number.isSafeInteger(version) || version < 1) {
+      incomplete.add(match);
+      continue;
+    }
+    if (!groups.has(match)) groups.set(match,[]);
+    groups.get(match).push(id+':'+version);
+  }
+  for (const match of incomplete) groups.delete(match);
+  return new Map(await Promise.all([...groups].map(async ([match,pairs])=>
+    [match,await digest(pairs.sort().join('\n'))])));
+}
+
+export async function captureDeletionReview(state) {
+  const manualDeletionVersions = Object.freeze({...state.tombstones});
+  const manualDeletionMatches = Object.freeze(await deletionMatches(state));
+  const approvalTokens = await deletionApprovalTokens(manualDeletionMatches,manualDeletionVersions);
+  return {manualDeletionMatches,manualDeletionVersions,approvalTokens};
+}
+
 function increment(counts, key) { counts.set(key,(counts.get(key) || 0)+1); }
 function claim(counts, key) {
   const count = counts.get(key) || 0;
@@ -423,6 +450,8 @@ function claim(counts, key) {
 export async function prepareImport(records, entries, fileDigest, state = {}) {
   const history = state.history || categoryHistory(entries);
   const deletedMatches = state.manualDeletionMatches || await deletionMatches(state);
+  const tokens = state.approvalTokens || await deletionApprovalTokens(deletedMatches,state.manualDeletionVersions || state.tombstones);
+  const deletionSignatures = new Set(Object.values(deletedMatches));
   const removedIds = new Set([...(state.manuallyDeletedIds || []),...Object.keys(deletedMatches)]);
   const undoIds = new Set(Object.keys(state.undoRestorableIds || {})), conflicts = new Set(state.blockedEntryIds || []);
   const live = new Map(await Promise.all(entries.map(async entry=>[entry.id,await storedMatch(entry)])));
@@ -471,7 +500,20 @@ export async function prepareImport(records, entries, fileDigest, state = {}) {
     const possible = softMatch && !possibleRemoval && claim(liveCounts,match);
     const transfer = candidate.transfer || transferText.test(candidate.label);
     const categoryHint = history(candidate.label,candidate.kind);
-    const flags = {already,possible,possibleRemoval,ambiguousId,transfer,removed,blocked};
-    return {...candidate,category:categoryHint || candidate.category,categoryHint,...flags,selected:bulkSelectable(flags)};
+    const missingRemovalVersion = deletionSignatures.has(match) && !tokens.has(match);
+    const flags = {already,possible,possibleRemoval,ambiguousId,transfer,removed,blocked,missingRemovalVersion};
+    return {...candidate,category:categoryHint || candidate.category,categoryHint,...flags,
+      previewDeletionToken:tokens.get(match) || '',selected:bulkSelectable(flags)};
   });
+}
+
+// Preserve form edits when another device changes the ledger during review.
+// A replacement ID or different deletion set needs a fresh row-level choice.
+export function retainReviewedRow(row,prior) {
+  if (!prior || row.already || row.removed || row.blocked) return;
+  for (const key of ['label','date','kind','amountCents','category']) row[key]=prior[key];
+  row.removalReviewChanged = !!prior.removalReviewChanged || row.id!==prior.id ||
+    row.previewDeletionToken!==prior.previewDeletionToken || row.missingRemovalVersion!==prior.missingRemovalVersion;
+  row.selected = prior.selected && !row.missingRemovalVersion && !row.removalReviewChanged && !row.possibleRemoval &&
+    (!row.possible || prior.possible) && (!row.ambiguousId || prior.ambiguousId);
 }

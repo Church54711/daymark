@@ -182,17 +182,8 @@ h1 {
   color: #695632;
   font: 21px var(--serif);
 }
-.rail-footer b,
-.rail-footer small {
-  display: block;
-}
 .rail-footer b {
   font-size: 13px;
-}
-.rail-footer small {
-  font-size: 11px;
-  color: var(--muted);
-  margin-top: 1px;
 }
 .page-frame {
   margin-left: var(--rail);

@@ -19,7 +19,7 @@ async function checkedOrigin(url, fingerprint) {
 }
 
 // Browser adapter for the mobile UI. WebView and Keystore still need native coverage.
-export async function attachAndroidShell(context) {
+export async function attachAndroidShell(context, { beforeSend, afterReceive } = {}) {
   let device;
   let origin;
   let online = true;
@@ -67,12 +67,15 @@ export async function attachAndroidShell(context) {
     }
     if (!path.startsWith('/api/')) throw Error('Unexpected native test route');
     if (!online) return [0, { error:'The test phone is offline.' }];
+    await beforeSend?.({method,path,data});
     const result = await context.request.fetch(origin + path, {
       method, ignoreHTTPSErrors: true,
       headers: { Authorization: 'Bearer ' + device.token },
       ...(data == null ? {} : { data })
     });
-    return [result.status(), await result.json()];
+    const response=await result.json();
+    afterReceive?.({method,path,status:result.status(),response});
+    return [result.status(), response];
   });
   await context.addInitScript(() => {
     window.PocketAndroid = {

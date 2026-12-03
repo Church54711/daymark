@@ -65,6 +65,11 @@
   color: var(--accent-text);
   box-shadow: var(--shadow);
 }
+[data-theme="dark"] .pl-tabs button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-soft-ink);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
 .pl-tabs button:focus-visible,
 .pl-page button:focus-visible,
 .pl-page summary:focus-visible {
