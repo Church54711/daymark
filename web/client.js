@@ -198,12 +198,56 @@ function validatePlan(input) {
   return plan;
 }
 
+// A refused statement is a proposal in the outbox. Its 409 can arrive
+// after the last successful GET. Use whichever Windows observation is newer.
+function importRefusal(ledger,op,info) {
+  if (!info.removalHold && (!guardedImport(op) || op.backup)) return null;
+  const cached=ledger.entries[op.key],reported=info.remote;
+  const entry=(reported?.version||0)>(cached?.version||0)?reported:cached;
+  const tombstone=ledger.tombstones?.[op.key]||0;
+  const version=Math.max(info.version||0,entry?.version||0,tombstone);
+  const deleted=version>0 && (tombstone===version || (info.deleted===true && info.version===version));
+  const remote=!deleted && entry?.version===version ? entry : null;
+  // An owned undo tombstone at baseVersion can still be restored after a
+  // cross-ID review. A later use or deletion of this exact ID rules that out.
+  const removalHold=!!info.removalHold && (op.backup || (!remote && version===op.baseVersion));
+  const exactIdRemoved=!removalHold && deleted && (!info.status || info.status===409);
+  return {remote,version,deleted,removalHold,importRejected:!removalHold,exactIdRemoved,
+    awaitingRemote:!remote && !deleted && version>0,opId:op.opId,local:op.value};
+}
+function importRefusals(ledger) {
+  const result=new Map(),seen=new Set();
+  if (!Object.keys(ledger.blocked).length) return result;
+  for (const op of ledger.queue) {
+    if (!ledger.blocked[op.key]) continue;
+    if (!seen.has(op.key)) {
+      seen.add(op.key);
+      const hold=importRefusal(ledger,op,ledger.blocked[op.key]);
+      if (hold) result.set(op.key,hold);
+    } else if (result.has(op.key) && op.value) result.get(op.key).local=op.value;
+  }
+  return result;
+}
+function applyRefusal(entries,tombstones,key,hold) {
+  if (hold.remote) entries[key]=hold.remote; else delete entries[key];
+  if (hold.deleted) tombstones[key]=hold.version; else delete tombstones[key];
+}
+function retainRefusal(ledger,key,hold) {
+  ledger.tombstones||={};
+  if (!hold.deleted || ledger.tombstones[key]!==hold.version) {
+    if (ledger.deletedImportMatches) delete ledger.deletedImportMatches[key];
+    if (ledger.undoTombstones) delete ledger.undoTombstones[key];
+  }
+  applyRefusal(ledger.entries,ledger.tombstones,key,hold);
+}
 function projected(ledger) {
   const entries = { ...ledger.entries };
   const tombstones = {...ledger.tombstones};
+  const refused=importRefusals(ledger);
+  for (const [key,hold] of refused) applyRefusal(entries,tombstones,key,hold);
   let plan = { ...initialPlan, ...ledger.plan }, planVersion = ledger.planVersion;
   for (const op of ledger.queue) {
-    if (ledger.blocked[op.key]?.removalHold) continue;
+    if (refused.has(op.key)) continue;
     if (op.key === 'plan') { plan = {...plan,...op.value}; planVersion = op.baseVersion + 1; }
     else if (op.value === null) {delete entries[op.key]; tombstones[op.key]=op.baseVersion+1;}
     else {
@@ -212,7 +256,7 @@ function projected(ledger) {
       delete tombstones[op.key];
     }
   }
-  return { entries, plan, planVersion, tombstones };
+  return { entries, plan, planVersion, tombstones, refused };
 }
 function commitValue(ledger, op, version, deletedMatch) {
   if (op.key === 'plan') { ledger.plan = op.value; ledger.planVersion = version; }
@@ -260,10 +304,10 @@ function restoreSummary(record, projection) {
   return result;
 }
 
-function undoRestorations(ledger,tombstones) {
+function undoRestorations(ledger,{tombstones,refused}) {
   const possible={...ledger.undoTombstones};
   for(const op of ledger.queue) {
-    if(ledger.blocked[op.key]?.removalHold) continue;
+    if(refused.has(op.key)) continue;
     if(op.undoOf) possible[op.key]={version:op.baseVersion+1,mutationId:op.opId};
     else delete possible[op.key];
   }
@@ -272,10 +316,10 @@ function undoRestorations(ledger,tombstones) {
 
 // An import must see a manual deletion even while it is still in the outbox.
 // Older queues may have captured the row but predate compact fingerprints.
-function deletedImportEvidence(ledger, projection,undoable=undoRestorations(ledger,projection.tombstones)) {
+function deletedImportEvidence(ledger, projection,undoable=undoRestorations(ledger,projection)) {
   const matches={...ledger.deletedImportMatches}, before={}, visible={...ledger.entries};
   for (const op of ledger.queue) {
-    if (op.key==='plan' || ledger.blocked[op.key]?.removalHold) continue;
+    if (op.key==='plan' || projection.refused.has(op.key)) continue;
     const previous=op.before || visible[op.key];
     const known=op.deletedMatch || previous?.statementMatch || matches[op.key];
     delete matches[op.key]; delete before[op.key];
@@ -331,13 +375,13 @@ export class LedgerClient {
   snapshot() {
     const projection=projected(this.ledger);
     const { entries, plan, planVersion, tombstones } = projection;
-    const undoable=undoRestorations(this.ledger,tombstones);
+    const undoable=undoRestorations(this.ledger,projection);
     const conflicts = Object.entries(this.ledger.blocked).map(([id, info]) => {
-      const local = info.removalHold ? this.ledger.queue.filter(op=>op.key===id && op.value).at(-1)?.value :
-        id === 'plan' ? plan : entries[id] || null;
-      const removals=info.removalHold ? Object.entries(this.ledger.deletedImportMatches||{}).filter(([,m])=>m===info.sourceMatch)
+      const held=projection.refused.get(id);
+      const local = held?.local || (id === 'plan' ? plan : entries[id] || null);
+      const removals=held?.removalHold ? Object.entries(this.ledger.deletedImportMatches||{}).filter(([,m])=>m===info.sourceMatch)
         .map(([key])=>({id:key.slice(6),version:this.ledger.tombstones?.[key]})) : undefined;
-      return { id, kind: id === 'plan' ? 'plan' : 'entry', local, ...info, removals,
+      return { id, kind: id === 'plan' ? 'plan' : 'entry', local, ...info, ...held, removals,
         label: local?.label || info.remote?.label || (id === 'plan' ? 'Savings plan' : 'Deleted transaction') };
     });
     return clone({
@@ -520,10 +564,11 @@ export class LedgerClient {
         ...(op.undoOf?{undoOf:op.undoOf}:{}),...(op.restoreOf?{restoreOf:op.restoreOf}:{}),...(op.receiptId?{restoreReceipt:op.receiptId}:{})};
     });
     const projection=projected(ledger);
+    const conflicts=Object.fromEntries(Object.entries(ledger.blocked).map(([key,info])=>[key,{...info,...projection.refused.get(key)}]));
     return clone({format:'daymark-workspace-recovery',version:1,createdAt:new Date().toISOString(),workspaceId:id,
       hostId:ledger.hostId||null,lastSync:ledger.lastSync,hostLabel:ledger.peer?.label||null,url:ledger.peer?.url||null,
       entries:Object.values(projection.entries),plan:projection.plan,planVersion:projection.planVersion,pendingOperations,
-      conflicts:ledger.blocked,tombstones:Object.fromEntries(Object.entries(projection.tombstones).map(([key,version])=>[key.slice(6),version]))});
+      conflicts,tombstones:Object.fromEntries(Object.entries(projection.tombstones).map(([key,version])=>[key.slice(6),version]))});
   }
   async refreshCache() {
     const scope = this.scope;
@@ -685,6 +730,8 @@ export class LedgerClient {
             // Discard only an isolated unsynced import. Keep any edits made
             // after the import available for conflict review.
             if (related.length===1 && related[0].opId===item.mutationId) {
+              const refused=current.refused.get(key);
+              if (refused) retainRefusal(ledger,key,refused);
               ledger.queue=ledger.queue.filter(op=>op.opId!==item.mutationId); delete ledger.blocked[key];
             }
           }
@@ -825,6 +872,7 @@ export class LedgerClient {
         }
         if (remote) {conflict.version = key === 'plan' ? ledger.planVersion : remote.version;conflict.deleted=false;}
         else if (ledger.tombstones?.[key]) {conflict.version=ledger.tombstones[key];conflict.deleted=true;}
+        else if (server.tombstones && key!=='plan') {conflict.version=0;conflict.deleted=false;}
       }
       ledger.lastSync = new Date().toISOString();
     }, scope);
@@ -911,6 +959,17 @@ export class LedgerClient {
           if (isUndo) item.state='skipped';
           return false; // The expected import no longer owns this version.
         }
+        const plan=op.key==='plan',remote=plan?ledger.plan:ledger.entries[op.key]||null;
+        const conflict={
+          remote,version:receipt.version??(plan?ledger.planVersion:remote?.version||0),
+          deleted:receipt.deleted??(!remote&&!plan && !guardedImport(op)),reason:receipt.error,status:receipt.status,
+          ...(receipt.sourceMatch?{removalHold:true,removalReview:receipt.removalReview,sourceMatch:receipt.sourceMatch,opId:op.opId}:{}),
+        };
+        const refused=importRefusal(ledger,op,conflict);
+        if (refused) {
+          retainRefusal(ledger,op.key,refused);
+          Object.assign(conflict,{remote:refused.remote,version:refused.version,deleted:refused.deleted});
+        }
         if (op.tracked && queuedUndos.has(op.opId)) {
           if (isSource) item.state='skipped';
           cancelUndos.add(op.opId);
@@ -922,13 +981,7 @@ export class LedgerClient {
           const restored=receiptItems.get(waiting.receiptId)?.get(waiting.receiptItem);
           if (restored) restored.state='conflicts';
         }
-        const plan = op.key === 'plan';
-        const remote = plan ? ledger.plan : ledger.entries[op.key] || null;
-        ledger.blocked[op.key] = {
-          remote, version:receipt.version ?? (plan ? ledger.planVersion : remote?.version || 0),
-          deleted:receipt.deleted ?? (!remote && !plan), reason:receipt.error,
-          ...(receipt.sourceMatch?{removalHold:true,removalReview:receipt.removalReview,sourceMatch:receipt.sourceMatch,opId:op.opId}:{}),
-        };
+        ledger.blocked[op.key]=conflict;
         return true;
       });
     }, scope);
@@ -1019,11 +1072,21 @@ export class LedgerClient {
   async resolveConflict(key, choice, reviewedVersion, reviewedRemoval) {
     if (!['local', 'remote'].includes(choice)) throw new Error('Choose which version to keep.');
     await this.edit(ledger => {
-      const conflict = ledger.blocked[key];
-      if (!conflict) return;
+      const stored=ledger.blocked[key];
+      if (!stored) return;
+      const related=ledger.queue.filter(op=>op.key===key),last=related.at(-1);
+      const held=related.length && importRefusal(ledger,related[0],stored);
+      const conflict={...stored,...held};
       if (reviewedVersion !== undefined && reviewedVersion !== conflict.version)
         throw new Error('Another device changed this item again. Reopen the conflict to review the latest version.');
-      const related=ledger.queue.filter(op=>op.key===key),last=related.at(-1);
+      if (conflict.importRejected) {
+        if (choice==='local') throw new Error(conflict.exactIdRemoved ?
+          'This exact statement row was removed on Windows. Skip it to preserve the deletion.' :
+          'Windows rejected this statement row. Skip the proposed import to keep the current ledger.');
+        if (reviewedRemoval!==undefined || reviewedVersion!==conflict.version)
+          throw new Error('This statement row changed. Reopen the review before skipping it.');
+        retainRefusal(ledger,key,held);
+      }
       if (conflict.removalHold) {
         if (conflict.removalReview!==reviewedRemoval || reviewedVersion!==conflict.version)
           throw new Error('The matching removals changed. Reopen the review to see the latest version.');
@@ -1046,8 +1109,6 @@ export class LedgerClient {
         delete ledger.blocked[key];
         return;
       }
-      if(choice==='local' && conflict.deleted && !conflict.remote && guardedImport(related[0]) && !related[0].backup)
-        throw new Error('This exact statement row was removed on Windows. Skip it to preserve the deletion.');
       let carry={};
       for (const op of ledger.queue.filter(op=>op.key===key && op.receiptId)) {
         const restored=ledger.restoreReceipts?.[op.receiptId]?.items.find(item=>item.ref===op.receiptItem);

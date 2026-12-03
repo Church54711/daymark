@@ -20,6 +20,8 @@
 }
 .plaid-list {
   display: grid;
+  grid-template-columns: 1.1rem minmax(0, 1fr) minmax(7rem, 11rem) max-content;
+  column-gap: .8rem;
   border-top: 1px solid var(--line, #d6ded5);
 }
 .plaid-review-change {
@@ -30,12 +32,28 @@
   color: var(--warning-text);
   line-height: 1.45;
 }
+.plaid-review-head,
 .plaid-row {
   display: grid;
-  grid-template-columns: 1.1rem minmax(0, 1fr) minmax(7rem, 11rem) max-content;
+  grid-column: 1 / -1;
+  grid-template-columns: 1.1rem minmax(0, 1fr) minmax(7rem, 11rem) 9ch;
+  grid-template-columns: subgrid;
   grid-template-areas: "check merchant category amount";
   align-items: center;
-  gap: 0.5rem 0.8rem;
+  column-gap: inherit;
+}
+.plaid-review-head {
+  padding: .6rem 0;
+  color: var(--muted);
+  font-size: .77rem;
+  font-weight: 600;
+  border-bottom: 1px solid var(--line);
+}
+.plaid-heading-merchant { grid-area: merchant; }
+.plaid-heading-category { grid-area: category; }
+.plaid-heading-amount { grid-area: amount; text-align: end; }
+.plaid-row {
+  row-gap: .5rem;
   min-height: 3.7rem;
   padding: 0.5rem 0;
   border-bottom: 1px solid var(--line, #d6ded5);
@@ -70,6 +88,7 @@
   min-width: 0;
 }
 .plaid-category-label {
+  display: none;
   color: var(--muted);
   font-size: .75rem;
 }
@@ -101,5 +120,8 @@
     row-gap: .3rem;
     padding-block: .7rem;
   }
+  .plaid-list { grid-template-columns: minmax(0, 1fr); }
+  .plaid-review-head { display: none; }
+  .plaid-category-label { display: inline; }
   .plaid-category { grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: .5rem; }
 }

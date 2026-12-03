@@ -570,6 +570,10 @@ main:focus {
 .donut-center small {
   font-size: 11px;
   color: var(--muted);
+  max-width: 61%;
+  line-height: 1.15;
+  text-align: center;
+  text-wrap: balance;
 }
 .donut-center strong {
   font-size: clamp(17px, 1.6vw, 26px);

@@ -4,6 +4,7 @@ import {isDeepStrictEqual} from 'node:util';
 import {createHash} from 'node:crypto';
 import { LedgerClient, RequestError } from '../web/client.js';
 import {statementMatch} from '../web/statement-parser.js';
+import {makeBackup,transactionCSV} from '../web/connections-data.js';
 
 class MemoryStore {
   values = new Map();
@@ -711,8 +712,121 @@ test('an exact statement ID removed on Windows cannot be converted into a new pu
   await c.importEntries([candidate],{name:'Old queue.csv'});
   await createManual(h,candidate.id);await h.send('DELETE','/api/entries/'+candidate.id,{baseVersion:1});
   await c.sync();const conflict=c.snapshot().conflicts[0];assert.equal(conflict.deleted,true);
+  assert.equal(conflict.exactIdRemoved,true);assert.equal(conflict.importRejected,true);assert.equal(conflict.removalHold,false);
+  assert.equal(conflict.local.amountCents,candidate.amountCents);assert.deepEqual(c.snapshot().entries,[]);
+  assert.deepEqual(makeBackup(c.snapshot()).entries,[]);assert.equal(transactionCSV(c.snapshot()).includes('Milk tea'),false);
   await assert.rejects(c.resolveConflict(conflict.id,'local',conflict.version),/exact statement row was removed/);
   await c.resolveConflict(conflict.id,'remote',conflict.version);await c.sync();
   assert.equal(c.snapshot().lastImport.skipped,1);assert.equal(c.snapshot().entries.length,0);
   assert.equal(h.hosts[h.a].entries.size,0);assert.equal(h.hosts[h.a].tombstones.get(candidate.id),2);
+});
+
+test('a mixed exact-ID rejection checkpoints the tombstone before a failed final GET and projects only its accepted sibling',async()=>{
+  const h=harness(),c=h.create();await c.init();await c.pair({fingerprint:h.a});
+  const lost=sample({id:'imp-exact-lost',label:'Refused purchase',amountCents:1234});
+  const sibling=sample({id:'imp-good',label:'Train fare',amountCents:897});
+  await c.importEntries([lost,sibling],{name:'Mixed.csv'});
+  await c.saveEntry({...c.snapshot().entries.find(e=>e.id===lost.id),label:'Locally renamed proposal',amountCents:1989});
+  let failState=false;
+  c.send=(method,path,...args)=>failState && path==='/api/state' ? Promise.reject(new RequestError(0,{error:'unreachable'})):h.send(method,path,...args);
+  h.controls.beforeWrite=async()=>{
+    await createManual(h,lost.id,lost);await h.send('DELETE','/api/entries/'+lost.id,{baseVersion:1});failState=true;
+  };
+  await c.sync();
+  const verify=async(client)=>{
+    const state=client.snapshot(),hold=state.conflicts[0];
+    assert.deepEqual(state.entries.map(e=>[e.id,e.amountCents]),[[sibling.id,897]]);
+    assert.equal(state.tombstones[lost.id],2);assert.equal(state.lastImport.conflicts,1);
+    assert.equal(state.lastImport.eligible,1);assert.equal(state.lastImport.saved,1);
+    assert.equal(hold.exactIdRemoved,true);assert.equal(hold.removalHold,false);assert.equal(hold.remote,null);
+    assert.equal(hold.local.label,'Locally renamed proposal');assert.equal(hold.local.amountCents,1989);
+    assert.deepEqual(makeBackup(state).entries.map(e=>e.id),[sibling.id]);
+    assert.ok(transactionCSV(state).includes('Train fare'));assert.ok(!transactionCSV(state).includes('proposal'));
+    const archive=await client.exportRecovery(client.scope);
+    assert.deepEqual(archive.entries.map(e=>e.id),[sibling.id]);
+    assert.deepEqual(archive.pendingOperations.map(op=>op.operation),['create','update']);
+    assert.equal(archive.conflicts[hold.id].exactIdRemoved,true);
+  };
+  assert.equal(c.snapshot().status,'offline');await verify(c);
+  const n=h.create();await n.init();await verify(n);await n.sync();await verify(n);
+  assert.equal(n.snapshot().conflicts[0].version,2);
+  await n.resolveConflict('entry:'+lost.id,'remote',2);await n.sync();
+  assert.equal(n.snapshot().pending,0);assert.equal(n.snapshot().lastImport.skipped,1);
+  assert.deepEqual(n.snapshot().entries.map(e=>e.id),[sibling.id]);assert.equal(n.snapshot().tombstones[lost.id],2);
+});
+
+test('existing pre-upgrade generic refusals mask stale live values and survive offline skip or undo without network reconciliation',async()=>{
+  for (const choice of ['skip','undo']) {
+    const h=harness(),c=h.create();await c.init();
+    const proposal=sample({id:'imp-archived',label:'Attempt to revive'});
+    await c.importEntries([proposal],{name:'Legacy.csv'});
+    const stored=h.store.values.get(c.scope),key='entry:'+proposal.id;
+    // Older clients could retain both an earlier GET of a live row and a
+    // subsequent authoritative deleted:true receipt if the final GET failed.
+    stored.entries[key]={...proposal,note:'',label:'Stale Windows row',version:1};
+    stored.blocked[key]={remote:stored.entries[key],version:2,deleted:true,reason:'Another device changed this record.'};
+    stored.lastImport.items[key].state='conflicts';
+    const n=h.create();await n.init();const state=n.snapshot();
+    assert.deepEqual(state.entries,[]);assert.equal(state.tombstones[proposal.id],2);
+    assert.equal(state.conflicts[0].exactIdRemoved,true);assert.equal(state.conflicts[0].local.label,proposal.label);
+    assert.equal(state.conflicts[0].remote,null);assert.deepEqual(makeBackup(state).entries,[]);
+    if(choice==='skip') await n.resolveConflict(key,'remote',2);
+    else await n.undoLastImport(state.lastImport.id);
+    const reopened=h.create();await reopened.init();
+    assert.deepEqual(reopened.snapshot().entries,[]);assert.equal(reopened.snapshot().tombstones[proposal.id],2);
+    assert.equal(reopened.snapshot().pending,0);assert.equal(reopened.snapshot().lastImport.skipped,1);
+  }
+});
+
+test('live-ID conflicts hide an unknown amount until Windows supplies it, then show only its latest confirmed value through edits and removal',async()=>{
+  const h=harness(),c=h.create();await c.init();await c.pair({fingerprint:h.a});
+  const submitted=sample({id:'imp-collision',label:'Rejected local amount',amountCents:10000});
+  await c.importEntries([submitted],{name:'Collision.csv'});
+  let failState=false;
+  c.send=(method,path,...args)=>failState && path==='/api/state'?Promise.reject(new RequestError(0,{error:'unreachable'})):h.send(method,path,...args);
+  h.controls.beforeWrite=async()=>{
+    await createManual(h,submitted.id,{amountCents:450,label:'Windows transaction'});failState=true;
+  };
+  await c.sync();let state=c.snapshot();
+  assert.equal(state.conflicts[0].importRejected,true);assert.equal(state.conflicts[0].exactIdRemoved,false);
+  assert.equal(state.conflicts[0].awaitingRemote,true);assert.deepEqual(state.entries,[]);assert.deepEqual(state.tombstones,{});
+  assert.deepEqual(makeBackup(state).entries,[]);assert.equal(transactionCSV(state).includes('100.00'),false);
+  const n=h.create();await n.init();assert.deepEqual(n.snapshot().entries,[]);await n.sync();state=n.snapshot();
+  assert.equal(state.conflicts[0].awaitingRemote,false);assert.equal(state.conflicts[0].local.amountCents,10000);
+  assert.equal(state.conflicts[0].remote.amountCents,450);assert.equal(state.entries[0].amountCents,450);
+  assert.equal(makeBackup(state).entries[0].amountCents,450);assert.equal(transactionCSV(state).includes('4.50'),true);
+  await h.send('PUT','/api/entries/'+submitted.id,{entry:{...submitted,label:'Edited on Windows',amountCents:395},baseVersion:1});
+  await n.sync();assert.equal(n.snapshot().entries[0].amountCents,395);
+  await h.send('DELETE','/api/entries/'+submitted.id,{baseVersion:2});await n.sync();
+  assert.equal(n.snapshot().conflicts[0].exactIdRemoved,true);assert.deepEqual(n.snapshot().entries,[]);
+  await assert.rejects(n.resolveConflict(state.conflicts[0].id,'remote',1),/changed/);
+  await n.resolveConflict(state.conflicts[0].id,'remote',3);assert.equal(n.snapshot().tombstones[submitted.id],3);
+});
+
+test('a stable-ID tombstone supersedes an older separate-purchase offer and rejects its stale decision',async()=>{
+  const h=harness(),c=h.create();await c.init();await c.pair({fingerprint:h.a});
+  const source=await createManual(h,'removed-separate');const candidate={...source,id:'imp-now-exact'};
+  await c.importEntries([candidate],{name:'Old.csv'});
+  await h.send('DELETE','/api/entries/'+source.id,{baseVersion:1});await c.sync();
+  const old=c.snapshot().conflicts[0];assert.equal(old.removalHold,true);
+  await h.send('PUT','/api/entries/'+candidate.id,{entry:candidate,baseVersion:0,removalReview:old.removalReview});
+  await h.send('DELETE','/api/entries/'+candidate.id,{baseVersion:1});await c.sync();
+  const current=c.snapshot().conflicts[0];
+  assert.equal(current.exactIdRemoved,true);assert.equal(current.removalHold,false);assert.deepEqual(c.snapshot().entries,[]);
+  await assert.rejects(c.resolveConflict(old.id,'local',old.version,old.removalReview),/changed/);
+  await assert.rejects(c.resolveConflict(old.id,'remote',current.version,old.removalReview),/changed/);
+  await c.resolveConflict(current.id,'remote',current.version);await c.sync();assert.equal(h.hosts[h.a].entries.size,0);
+});
+
+test('permanent validation refusals hold imported rows without inventing a tombstone or a recoverable purchase',async()=>{
+  const h=harness(),c=h.create();await c.init();await c.pair({fingerprint:h.a});
+  const input=sample({id:'imp-invalid-on-host'});
+  await c.importEntries([input],{name:'Rejected.csv'});
+  c.send=(method,path,...args)=>method==='PUT' && path.endsWith(input.id)?
+    Promise.reject(new RequestError(422,{error:'Unsupported category on this host.'})):h.send(method,path,...args);
+  await c.sync();const state=c.snapshot(),conflict=state.conflicts[0];
+  assert.equal(conflict.importRejected,true);assert.equal(conflict.exactIdRemoved,false);assert.equal(conflict.removalHold,false);
+  assert.deepEqual(state.entries,[]);assert.deepEqual(state.tombstones,{});assert.deepEqual(makeBackup(state).entries,[]);
+  await assert.rejects(c.resolveConflict(conflict.id,'local',0),/rejected/);await c.resolveConflict(conflict.id,'remote',0);
+  assert.equal(c.snapshot().pending,0);assert.equal(c.snapshot().lastImport.skipped,1);
 });

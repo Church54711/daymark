@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {backupDue,formerLedgerTitle,makeBackup,pairingLink,parsePairing,previewBackup,readBackup,recoveryExport,recoveryPreview,removedImportReview,restoreOutcome,transactionCSV} from '../web/connections-data.js';
+import {backupDue,formerLedgerTitle,importConflictKind,makeBackup,pairingLink,parsePairing,previewBackup,readBackup,recoveryExport,recoveryPreview,removedImportReview,restoreOutcome,transactionCSV} from '../web/connections-data.js';
 import qrCode from '../web/vendor/qrcode.js';
 
 const plan = {startingCents:-20, monthlyIncomeCents:100_000, monthlyExpenseCents:50_000,
@@ -148,17 +148,46 @@ test('a held import describes the proposed row independently of the removed tran
   const held={id:'entry:proposed',local:{...coffee,id:'proposed'},remote:null,version:0,removalHold:true,
     removals:[{id:'different-removed-entry',version:4}],removalReview:'a3'.repeat(32)};
   const review=removedImportReview(held);
-  assert.equal(review.title,'Coffee');
-  assert.match(review.amount,/4.90/);
-  assert.match(review.date,/2024/);
-  assert.equal(review.entryType,'Expense');
+  assert.equal(importConflictKind(held),'overlap');
+  assert.equal(review.proposed.title,'Coffee');
+  assert.match(review.proposed.amount,/4.90/);
+  assert.match(review.proposed.date,/2024/);
+  assert.equal(review.proposed.entryType,'Expense');
   assert.equal(review.addLabel,'Add as separate purchase');
-  assert.match(review.match,/removed purchase with the same original statement details/);
+  assert.match(review.match,/removed purchase on Windows matches this statement row/);
   assert.doesNotMatch(JSON.stringify(review),/different-removed-entry|entry:proposed|Deleted/);
   const nowClear=removedImportReview({...held,local:{...coffee,kind:'income'},removalReview:'',removals:[]});
-  assert.equal(nowClear.entryType,'Income');
+  assert.equal(nowClear.proposed.entryType,'Income');
   assert.equal(nowClear.addLabel,'Add as separate deposit');
-  assert.match(nowClear.match,/currently reports no matching removed transaction/);
+  assert.match(nowClear.match,/no longer reports a matching removal/);
+});
+
+test('an exact statement deletion or guarded rejection offers skip only and preserves the proposed details',()=>{
+  const exact={id:'entry:coffee-1',local:coffee,remote:null,version:2,exactIdRemoved:true,importRejected:true};
+  const removed=removedImportReview(exact);
+  assert.equal(importConflictKind(exact),'removed');
+  assert.equal(removed.heading,'Review excluded statement row');
+  assert.equal(removed.match,'Windows already removed this exact statement row.');
+  assert.equal(removed.addLabel,null);
+  assert.equal(removed.windows,null);
+  assert.match(removed.hint,/excluded from spending totals and portable backups/);
+  assert.equal(removed.proposed.title,coffee.label);
+  assert.match(removed.proposed.amount,/4.90/);
+  assert.match(removed.proposed.date,/2024/);
+
+  const clash={...exact,exactIdRemoved:false,remote:{...coffee,label:'Earlier entry',amountCents:802}};
+  const rejected=removedImportReview(clash);
+  assert.equal(importConflictKind(clash),'rejected');
+  assert.equal(rejected.addLabel,null);
+  assert.equal(rejected.windows.title,'Earlier entry');
+  assert.match(rejected.windows.amount,/8.02/);
+  assert.equal(rejected.proposed.title,coffee.label);
+  const offline=removedImportReview({...clash,remote:null,awaitingRemote:true});
+  assert.equal(offline.windows,null);
+  assert.match(offline.hint,/Connect to Windows to see the current transaction/);
+  assert.doesNotMatch(offline.match,/removed this exact/);
+  assert.equal(importConflictKind({local:coffee,remote:null,deleted:true,version:2}),'');
+  assert.equal(importConflictKind({local:coffee,remote:null,restore:true,deleted:true}),'');
 });
 
 test('former ledgers get human titles even if historic metadata only contains an address or machine ID',()=>{

@@ -168,16 +168,34 @@ export function formerLedgerTitle(item) {
 const recoveryMoney = new Intl.NumberFormat(undefined,{style:'currency',currency:'USD'});
 const money = cents => recoveryMoney.format(cents/100);
 
-export function removedImportReview(conflict) {
-  const entry=conflict.local;
-  const kind=entry?.kind==='income' ? 'deposit' : 'purchase';
-  const match=conflict.removalReview
-    ? 'Windows found a removed '+kind+' with the same original statement details.'
-    : 'The earlier removal changed. Windows currently reports no matching removed transaction.';
+export function importConflictKind(conflict) {
+  if (conflict.exactIdRemoved) return 'removed';
+  if (conflict.removalHold || typeof conflict.removalReview==='string') return 'overlap';
+  return conflict.importRejected ? 'rejected' : '';
+}
+
+function statementRowFacts(entry) {
   const amount=Number.isSafeInteger(entry?.amountCents) ? money(entry.amountCents) : '';
   const date=validDate(entry?.date) ? new Date(entry.date+'T00:00:00Z').toLocaleDateString(undefined,{year:'numeric',month:'short',day:'numeric',timeZone:'UTC'}) : '';
-  return {match, title:entry?.label || 'Statement transaction', amount, date,
-    entryType:entry?.kind==='income'?'Income':'Expense', addLabel:'Add as separate '+kind};
+  return {title:entry?.label || 'Statement transaction',amount,date,entryType:entry?.kind==='income'?'Income':'Expense'};
+}
+
+export function removedImportReview(conflict) {
+  const kind=importConflictKind(conflict);
+  const proposed=statementRowFacts(conflict.local);
+  const windows=conflict.remote ? statementRowFacts(conflict.remote) : null;
+  if (kind==='removed' || kind==='rejected') {
+    const match=kind==='removed' ? 'Windows already removed this exact statement row.'
+      : windows ? 'Windows already has an entry for this statement reference.' : 'Windows rejected this statement row.';
+    const totals=conflict.local?.kind==='income' ? 'income totals' : 'spending totals';
+    const hint='This proposed row is excluded from '+totals+' and portable backups. Skip it to finish this review.';
+    return {heading:'Review excluded statement row',match,proposed,windows,addLabel:null,
+      hint:conflict.awaitingRemote ? hint+' Connect to Windows to see the current transaction.' : hint};
+  }
+  const type=conflict.local?.kind==='income' ? 'deposit' : 'purchase';
+  const match=conflict.removalReview ? 'A removed '+type+' on Windows matches this statement row.' : 'Windows no longer reports a matching removal.';
+  return {heading:'Review statement match',match,proposed,windows:null,addLabel:'Add as separate '+type,
+    hint:conflict.removalReview?'Skip this row if it repeats the removed payment. Add it if it was a separate payment.':'Choose whether to skip this row or add it as a separate payment.'};
 }
 
 const planAmounts = {

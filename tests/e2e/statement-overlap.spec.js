@@ -5,6 +5,7 @@ import { sampleEntries } from './sample.js';
 const button = (root, name) => root.getByRole('button', { name, exact: true });
 const checkbox = (root, name) => root.getByRole('checkbox', { name, exact: true });
 const state = page => page.evaluate(async () => (await import('/client.js')).client.snapshot());
+const navigate = (page,name) => page.locator('nav').getByRole('link',{name,exact:true}).filter({visible:true}).click();
 
 async function review(page, name, lines) {
   await button(page, 'Import statement').first().click();
@@ -100,14 +101,10 @@ test('overlapping statements on a fresh phone preserve deletions and require a s
   }
 });
 
-for (const includeSibling of [true,false]) {
-  const resolution=includeSibling ? 'Add as separate purchase' : 'Skip this import';
-  const route=includeSibling ? 'batch' : 'single';
-  test('a late Windows deletion holds the '+route+' statement upload until the user chooses '+resolution,async ({page,browser,host})=>{
+async function withLateDeletion({page,browser,host},{includeSibling,exactID},check) {
     const date=sampleEntries()[0].date;
-    const market=[date,'Maple shop','-12.34','Debit','checking-7730',''].join(',');
+    const market=[date,'Maple shop','-12.34','Debit','checking-7730',exactID?'bank-773':''].join(',');
     const sibling=[date,'Neighborhood books','-8.97','Debit','checking-7730','bank-324'].join(',');
-    const navigate=(target,name)=>target.locator('nav').getByRole('link',{name,exact:true}).filter({visible:true}).click();
     await page.goto(host.url);
     await expect.poll(async ()=>(await state(page)).status).toBe('synced');
     const pair=await page.evaluate(async ()=>{
@@ -146,8 +143,8 @@ for (const includeSibling of [true,false]) {
       const original=(await ledgerState(page)).entries[0];
       expect((await state(mobile)).entries).toEqual([]);
 
-      // Place the same weakly identified purchase on a different source row. The
-      // single-write case uses an unchecked transfer to create a distinct file.
+      // The statement places the purchase on a different row. Only an account-
+      // scoped bank reference can establish the same transaction ID in both.
       const transfer=[date,'Own account','-5.00','Internal Transfer','checking-7730',''].join(',');
       const lines=[includeSibling?sibling:transfer,market];
       await review(mobile,'Long statement.csv',lines);
@@ -158,7 +155,8 @@ for (const includeSibling of [true,false]) {
       await expect.poll(async ()=>(await state(mobile)).lastImport?.queued).toBe(rowCount);
       const queued=await state(mobile);
       const candidate=queued.entries.find(e=>e.label==='Maple shop');
-      expect(candidate.id).not.toBe(original.id);
+      if(exactID) expect(candidate.id).toBe(original.id);
+      else expect(candidate.id).not.toBe(original.id);
       const receiptID=queued.lastImport.id;
 
       await navigate(page,'Activity');
@@ -185,6 +183,18 @@ for (const includeSibling of [true,false]) {
       const untouched=includeSibling ? ['Neighborhood books'] : [];
       const labels=async ()=>(await ledgerState(page)).entries.map(e=>e.label).sort();
       await expect.poll(labels).toEqual(untouched);
+      await check({mobile,bridge,original,candidate,receiptID,untouched,labels});
+    } finally {
+      release();
+      await context.close();
+    }
+}
+
+for (const includeSibling of [true,false]) {
+  const route=includeSibling ? 'batch' : 'single';
+  const resolution=includeSibling ? 'Add as separate purchase' : 'Skip this import';
+  test('a late Windows deletion holds the '+route+' statement upload until the user chooses '+resolution,async ({page,browser,host})=>{
+    await withLateDeletion({page,browser,host},{includeSibling,exactID:false},async ({mobile,original,candidate,receiptID,untouched,labels})=>{
       await mobile.reload();
       const reviewButton=button(mobile,'Review import');
       await expect(reviewButton).toBeVisible();
@@ -196,7 +206,7 @@ for (const includeSibling of [true,false]) {
       expect(held.conflicts[0].removalReview).toMatch(/^[a-f0-9]{64}$/);
       await reviewButton.click();
       const dialog=mobile.getByRole('dialog',{name:'Review statement match'});
-      await expect(dialog).toContainText('Windows found a removed purchase with the same original statement details.');
+      await expect(dialog).toContainText('A removed purchase on Windows matches this statement row.');
       await expect(dialog).toContainText('Maple shop');
       await expect(dialog).toContainText('12.34');
       if(includeSibling) await capture(mobile,'mobile-review-statement-conflict');
@@ -219,9 +229,51 @@ for (const includeSibling of [true,false]) {
       expect((await state(mobile)).lastImport.id).toBe(receiptID);
       await expect.poll(labels).toEqual([]);
       expect((await ledgerState(page)).tombstones[original.id]).toBe(2);
-    } finally {
-      release();
-      await context.close();
-    }
+    });
+  });
+
+  test('exact ID removed on Windows stays out of '+route+' phone totals and exports before and after reload',async ({page,browser,host})=>{
+    await withLateDeletion({page,browser,host},{includeSibling,exactID:true},async ({mobile,bridge,original,receiptID,untouched,labels})=>{
+      for (const reload of [false,true]) {
+        if(reload) await mobile.reload();
+        await expect(button(mobile,'Review import')).toBeVisible();
+        const held=await state(mobile);
+        expect(held.lastImport).toMatchObject({id:receiptID,conflicts:1,saved:untouched.length,eligible:untouched.length});
+        expect(held.conflicts[0]).toMatchObject({id:'entry:'+original.id,exactIdRemoved:true,local:{id:original.id,amountCents:1234}});
+        await navigate(mobile,'Overview');
+        const spending=mobile.locator('.metric').filter({has:mobile.getByText('Spending',{exact:true})}).locator('strong');
+        await expect(spending).toHaveText(includeSibling?'$8.97':'$0.00');
+        if(reload && includeSibling) await capture(mobile,'mobile-confirmed-import-spending');
+        await navigate(mobile,'Connections');
+        const start=bridge.exports.length;
+        await button(mobile,'Export backup').click();
+        await button(mobile,'Export transactions CSV').click();
+        await expect.poll(()=>bridge.exports.length).toBe(start+2);
+        const [json,csv]=bridge.exports.slice(start);
+        expect(json.mimeType).toBe('application/json');
+        const backup=JSON.parse(json.text);
+        expect(backup.format).toBe('daymark-ledger');
+        expect(backup.entries.map(row=>row.label)).toEqual(untouched);
+        expect(csv.mimeType).toBe('text/csv');
+        const records=csv.text.trim().split(/\r?\n/);
+        expect(records[0]).toBe('Date,Description,Category,Debit,Credit,Note');
+        expect(records.slice(1)).toHaveLength(untouched.length);
+        if(includeSibling) expect(records[1]).toMatch(/"Neighborhood books",[^,]+,8\.97,/);
+      }
+      await button(mobile,'Review import').click();
+      const dialog=mobile.getByRole('dialog',{name:'Review excluded statement row'});
+      await expect(dialog).toContainText('Windows already removed this exact statement row.');
+      await expect(dialog).toContainText('Maple shop');
+      await expect(dialog).toContainText('$12.34');
+      await expect(dialog.getByRole('button',{name:/add as separate|keep this version|restore/i})).toHaveCount(0);
+      if(includeSibling) await capture(mobile,'mobile-exact-statement-removal');
+      await button(dialog,'Skip this import').click();
+      await expect(dialog).toBeHidden();
+      await expect.poll(async ()=>(await state(mobile)).lastImport?.skipped).toBe(1);
+      const final=await state(mobile);
+      expect(final.conflicts).toEqual([]);
+      expect(final.entries.map(e=>e.label)).toEqual(await labels());
+      expect((await ledgerState(page)).tombstones[original.id]).toBe(2);
+    });
   });
 }

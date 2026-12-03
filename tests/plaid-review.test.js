@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {capturePlaidReview,reviewPlaidRows,plaidImportSelection,submitPlaidSelection} from '../web/plaid.js';
+import {capturePlaidReview,refreshPlaidReview,reviewPlaidRows,plaidImportSelection,submitPlaidSelection} from '../web/plaid.js';
 import {expenseCategoryKeys} from '../web/ledger-ui.js';
 import {statementMatch} from '../web/statement-parser.js';
 
@@ -87,4 +87,47 @@ test('Plaid requires a fresh preview on added, removed, version-changed or incom
   assert.equal(review.rows[0].selected,false);
   const undone=await capturePlaidReview([tea],{...full,undoRestorableIds:{prior:3}});
   assert.equal(undone.rows[0].selected,true);
+});
+
+test('Plaid refreshes durable state after a transactional race and resets every affected choice',async()=>{
+  const tea=row('tea','Tea shop','coffee'), hash=await statementMatch(tea);
+  const second={...tea,id:'second-tea'};
+  const credit={...row('credit','Refund','income',2000),kind:'income',reviewCredit:true};
+  const unchecked=row('skipped','Market','groceries',8000);
+  const source=[tea,second,credit,unchecked];
+  let cached={entries:[],deletedImportMatches:{prior:hash},tombstones:{prior:3}},durable=cached;
+  let refreshed=0;
+  const client={
+    refreshCache:async()=>{await Promise.resolve();cached=durable;refreshed++;},
+    snapshot:()=>cached,
+    importEntries:async()=>{
+      durable={...cached,tombstones:{prior:5}};
+      throw Object.assign(new Error('Deletion changed in another window'),{code:'IMPORT_DELETIONS_CHANGED'});
+    }
+  };
+  const {review}=await refreshPlaidReview(client,source);
+  assert.deepEqual(review.rows.map(r=>r.selected),[false,true,false,true]);
+  review.rows[0].selected=true;
+  review.rows[1].categoryText='Team breakfast';
+  review.rows[2].selected=true;
+  review.rows[3].selected=false;
+  await assert.rejects(submitPlaidSelection(client,review,expenseCategoryKeys(),'Bank'),{code:'IMPORT_DELETIONS_CHANGED'});
+  assert.equal(cached.tombstones.prior,3);
+  const {review:updated}=await refreshPlaidReview(client,source,review);
+  assert.equal(cached.tombstones.prior,5);
+  assert.equal(refreshed,3);
+  assert.deepEqual(updated.rows.map(r=>r.selected),[false,false,true,false]);
+  assert.equal(updated.rows[1].categoryText,'Team breakfast');
+  assert.equal(updated.rows[1].removalChanged,true);
+});
+
+test('a removed tombstone never silently rechecks a prior Plaid selection',async()=>{
+  const tea=row('tea','Tea shop','coffee');
+  const state={entries:[],deletedImportMatches:{prior:await statementMatch(tea)},tombstones:{prior:2}};
+  const review=await capturePlaidReview([tea],state);
+  review.rows[0].selected=true;
+  const {review:updated}=await refreshPlaidReview({snapshot:()=>({entries:[]})},[tea],review);
+  assert.equal(updated.rows[0].locked,false);
+  assert.equal(updated.rows[0].selected,false);
+  assert.equal(updated.rows[0].removalChanged,true);
 });

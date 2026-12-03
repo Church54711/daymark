@@ -63,10 +63,38 @@ export async function capturePlaidReview(source,state) {
   return {rows,...observed};
 }
 
+export async function refreshPlaidReview(client, source, previous) {
+  // Another window can update IndexedDB before its broadcast reaches this
+  // window. Read that durable state before displaying replacement approvals.
+  await client.refreshCache?.();
+  const state=client.snapshot();
+  const current=await capturePlaidReview(source,state);
+  if(previous){
+    const priorRows=new Map(previous.rows.map(row=>[row.entry.id,row]));
+    for(const row of current.rows){
+      const old=priorRows.get(row.entry.id);
+      const hash=row.entry.statementMatch;
+      if(!old || row.locked || old.entry.statementMatch!==hash){
+        row.selected=false;
+        continue;
+      }
+      row.categoryText=old.categoryText;
+      row.removalChanged=(previous.approvalTokens.get(hash)||'')!==(current.approvalTokens.get(hash)||'') ||
+        row.incomplete!==old.incomplete;
+      const newWarning=(row.possibleRemoval&&!old.possibleRemoval) ||
+        (row.match && row.match!==old.match) || (row.entry.transfer&&!old.entry.transfer) ||
+        (row.entry.reviewCredit&&!old.entry.reviewCredit);
+      row.selected=old.selected && !old.locked && !row.removalChanged && !newWarning;
+    }
+  }
+  return {review:current, choices:expenseCategoryKeys(state.entries,state.plan)};
+}
+
 export async function submitPlaidSelection(client,review,choices,name) {
   const chosen=plaidImportSelection(review.rows,choices);
   if(!chosen.length) return 0;
   const selected=new Set(chosen.map(row=>row.statementMatch));
+  await client.refreshCache?.();
   const latest=await captureDeletionReview(client.snapshot());
   const currentSignatures=new Set(Object.values(latest.manualDeletionMatches));
   for(const hash of selected){
@@ -215,21 +243,9 @@ export function mountPlaid(container,{client,notify,openDialog,closeDialog}) {
   }
   function dialogActive(control) {return active && control.isConnected && control.closest('dialog')?.open;}
   async function review(data, from, through, trigger, previous) {
-    const state = client.snapshot();
-    const captured=await capturePlaidReview(data.rows,state);
+    const {review:captured,choices}=await refreshPlaidReview(client,data.rows,previous);
     if(!dialogActive(trigger))return;
     const {rows}=captured, perPage=15;
-    if(previous){
-      const prior=new Map(previous.map(row=>[row.entry.id,row]));
-      for(const row of rows){
-        const old=prior.get(row.entry.id);
-        if(old && !row.locked && old.entry.statementMatch===row.entry.statementMatch){
-          row.categoryText=old.categoryText;
-          row.selected=row.selected && old.selected;
-        }
-      }
-    }
-    const choices=expenseCategoryKeys(state.entries,state.plan);
     const datalist=element('datalist');
     datalist.id='plaid-categories-'+crypto.randomUUID();
     for(const key of choices) datalist.append(new Option(cat(key)[0]));
@@ -249,7 +265,7 @@ export function mountPlaid(container,{client,notify,openDialog,closeDialog}) {
       try {added=await submitPlaidSelection(client,captured,choices,name);}
       catch(err){
         if(err.code!=='IMPORT_DELETIONS_CHANGED')throw err;
-        if(dialogActive(commit))await review(data,from,through,commit,rows);
+        if(dialogActive(commit))await review(data,from,through,commit,captured);
         return;
       }
       if (dialogActive(commit)) {
@@ -262,12 +278,20 @@ export function mountPlaid(container,{client,notify,openDialog,closeDialog}) {
     const checkCount=()=>{const n=rows.filter(r=>r.selected&&!r.locked).length;amount.textContent=n+' selected';commit.disabled=!n;};
     function redraw() {
       list.replaceChildren(); nav.replaceChildren();
+      if(rows.length){
+        const header=wrap('plaid-review-head',
+          element('span','plaid-heading-merchant','Transaction'),
+          element('span','plaid-heading-category','Category'),
+          element('span','plaid-heading-amount','Amount'));
+        header.setAttribute('aria-hidden','true');list.append(header);
+      }
       for (const [i,row] of rows.slice(page*perPage,(page+1)*perPage).entries()) {
         const e=row.entry,b=element('input');b.type='checkbox';b.checked=row.selected;b.disabled=row.locked;b.setAttribute('aria-label','Import '+e.label);
         b.onchange=()=>{row.selected=b.checked;checkCount();};
         const note=row.blocked?'Sync conflict':row.removed?'Previously removed':row.existing?'Already in ledger':
           row.incomplete?'Waiting for deletion details to sync':
-          row.possibleRemoval?'Matches a previously removed transaction · select only for a separate transaction':
+          row.possibleRemoval?'Matches a previously removed transaction':
+          row.removalChanged?'Removal changed · review again':
           row.match?'Possible match · '+row.match:row.entry.transfer?(e.kind==='income'?'Possible transfer · imports as income':'Possible transfer or card payment'):row.entry.reviewCredit?'Review credit · imports as income':'';
         const label=element('strong','',e.label);const details=element('span','plaid-detail',shortDate.format(new Date(e.date+'T12:00:00'))+(note?' · '+note:''));
         b.id=datalist.id+'-row-'+i;
@@ -298,12 +322,13 @@ export function mountPlaid(container,{client,notify,openDialog,closeDialog}) {
       }
       checkCount();
     }
-    summary.textContent=rows.length ? 'Choose entries and adjust their categories. Familiar merchants use your ledger history. Possible matches, transfers, and unclassified credits start unchecked.' : 'No posted US-dollar transactions were available in this period.';
+    summary.textContent=rows.length ? 'Review categories and choose which transactions to import.' : 'No posted US-dollar transactions in this period.';
+    if(rows.some(row=>row.possibleRemoval))summary.textContent+=' Select a removal match only for a separate transaction.';
     if(data.skipped)summary.textContent+=' '+data.skipped+' pending, unsupported, or incomplete '+(data.skipped===1?'entry was':'entries were')+' omitted.';
     redraw();
     const content=panel(summary,datalist,list,nav,actions(amount,commit,button('Close',closeDialog)));
     if(previous){
-      const changed=element('p','plaid-review-change','A matching deletion changed after the previous review. Check the selections again before importing.');
+      const changed=element('p','plaid-review-change','A prior removal changed. Review the unchecked transactions.');
       changed.setAttribute('role','status');content.prepend(changed);
     }
     show('Review '+rows.length+' bank transaction'+(rows.length===1?'':'s'),content,{wide:true});

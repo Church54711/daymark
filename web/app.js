@@ -113,11 +113,11 @@ function statusUpdate(state = active.snapshot()) {
       state.platform === "android" ? "Synced to Windows" : "Saved on this PC",
     offline: "Offline",
     locked: "Connection needed",
-    conflict: "Review conflicts",
+    conflict: "Review " + state.conflicts.length + (state.conflicts.length === 1 ? " change" : " changes"),
     error: "Check connection",
     sample: "Sample ledger",
   };
-  const flagged = state.pending > 0 && state.status !== "local";
+  const flagged = state.pending > 0 && state.status !== "local" && state.status !== "conflict";
   status.className = "sync-pill " + state.status;
   status.innerHTML =
     "<i></i>" +
