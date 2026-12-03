@@ -227,11 +227,17 @@ dialog::backdrop {
 .budget-glance[data-state="over"] > div span {
   color: var(--warning-text);
 }
+.budget-glance[data-state="over"] {
+  --over-target-fill: repeating-linear-gradient(125deg,var(--warning-text) 0 5px,var(--warning-bg) 5px 7px);
+}
+.budget-glance[data-state="over"] progress {
+  height: 7px;
+}
 .budget-glance[data-state="over"] progress::-webkit-progress-value {
-  background: var(--warning-text);
+  background: var(--over-target-fill);
 }
 .budget-glance[data-state="over"] progress::-moz-progress-bar {
-  background: var(--warning-text);
+  background: var(--over-target-fill);
 }
 @media (max-width: 760px) {
   .annual-graph {

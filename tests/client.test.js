@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {isDeepStrictEqual} from 'node:util';
 import { LedgerClient, RequestError } from '../web/client.js';
+import {statementMatch} from '../web/statement-parser.js';
 
 class MemoryStore {
   values = new Map();
@@ -22,7 +23,7 @@ const sample = overrides => ({
   kind: 'expense', label: 'Milk tea', category: 'Food & drinks', date: '2026-11-23', amountCents: 625, ...overrides,
 });
 function fakeHost(hostId) {
-  return { hostId, entries: new Map(), tombstones: new Map(), mutations:new Map(),undoTombstones:new Map(),plan: new LedgerClient().snapshot().plan, planVersion: 0 };
+  return { hostId, entries: new Map(), tombstones: new Map(), mutations:new Map(),undoTombstones:new Map(),deletedMatches:new Map(),plan: new LedgerClient().snapshot().plan, planVersion: 0 };
 }
 function harness() {
   const store = new MemoryStore();
@@ -43,6 +44,7 @@ function harness() {
     if (path === '/api/state') return structuredClone({
       hostId: h.hostId, plan: h.plan, planVersion: h.planVersion, entries: [...h.entries.values()],
       tombstones:Object.fromEntries(h.tombstones),undoTombstones:Object.fromEntries(h.undoTombstones),supportsRecovery:!controls.legacy,
+      ...(!controls.legacy?{deletedImportMatches:Object.fromEntries(h.deletedMatches),supportsPlanMutationIds:true}:{}),
     });
     if (path === '/api/import') {
       (controls.batchSizes ||= []).push(body.entries.length);
@@ -62,8 +64,10 @@ function harness() {
       return {receipts};
     }
     if (path === '/api/plan') {
+      if (body.mutationId && h.planVersion>0 && [h.planVersion,h.planVersion-1].includes(body.baseVersion) && isDeepStrictEqual(body.plan,h.plan))
+        return {version:h.planVersion,existing:body.mutationId!==h.planMutation};
       if (body.baseVersion !== h.planVersion) throw new RequestError(409, { error: 'newer plan', version: h.planVersion });
-      h.plan = structuredClone(body.plan); return { version: ++h.planVersion };
+      h.planMutation=body.mutationId; h.plan = structuredClone(body.plan); return { version: ++h.planVersion };
     }
     assert.match(path, /^\/api\/(entries|restore)\//);
     const id = path.split('/').pop(), entry = h.entries.get(id);
@@ -77,9 +81,11 @@ function harness() {
       ((body.undoOf || body.restoreOf) && (body.undoOf || body.restoreOf)!==h.mutations.get(id))) throw new RequestError(409, { error: 'newer entry', version, deleted: !!tombstone });
     version++;
     h.mutations.set(id,body.mutationId);h.undoTombstones.delete(id);
+    h.deletedMatches.delete(id);
     if (method === 'PUT') {h.entries.set(id, { ...body.entry, version });h.tombstones.delete(id);}
     else { h.entries.delete(id); h.tombstones.set(id, version); }
     if (body.undoOf) h.undoTombstones.set(id,{version,mutationId:body.mutationId});
+    else if (method==='DELETE' && !controls.legacy && entry) h.deletedMatches.set(id,entry.statementMatch||await statementMatch(entry));
     if (controls.dropReply) { controls.dropReply = false; throw new RequestError(0, { error: 'connection reset' }); }
     return { version };
   };
@@ -465,4 +471,102 @@ test('legacy unscoped caches with unknown ownership remain exportable and never 
   const drafts=await next.recoveryWorkspaces();
   assert.equal(drafts[0].id,'android:first-device-ledger');
   assert.equal((await next.exportRecovery(drafts[0].id)).entries[0].id,'historic');
+});
+
+test('statement identity survives edits, offline manual deletion, retry, and remote metadata handoff',async()=>{
+  const h=harness(),c=h.create();await c.init();await c.pair({fingerprint:h.a});
+  const raw=sample({id:'statement-origin'});
+  const hash=await statementMatch(raw), imported={...raw,label:'My custom name',statementMatch:hash};
+  await c.importEntries([imported],{name:'February.csv'});await c.sync();
+  const edit={...c.snapshot().entries[0],label:'Second name'};delete edit.statementMatch;
+  const saved=await c.saveEntry(edit);assert.equal(saved.statementMatch,hash);
+  await assert.rejects(c.saveEntry({...saved,statementMatch:'a'.repeat(64)}),/cannot be changed/);
+  await assert.rejects(c.saveEntry({...saved,statementMatch:'BAD'}),/fingerprint/);
+  await c.sync();assert.equal(h.hosts[h.a].entries.get(raw.id).statementMatch,hash);
+  await c.deleteEntry(raw.id,saved.version);
+  assert.deepEqual(c.snapshot().deletedImportMatches,{[raw.id]:hash});
+  assert.equal(c.snapshot().pendingDeletedEntries.length,0);
+  h.controls.dropReply=true;await c.sync();
+  const next=h.create();await next.init();
+  assert.equal(next.snapshot().deletedImportMatches[raw.id],hash);await next.sync();
+  assert.equal(next.snapshot().pending,0);assert.equal(next.snapshot().deletedImportMatches[raw.id],hash);
+  // An independent local database learns only the compact tombstone from Windows.
+  const independent=new LedgerClient({platform:'android',send:h.send,win:null,store:new MemoryStore()});
+  independent.schedule=()=>{};await independent.init();await independent.sync();
+  assert.equal(independent.snapshot().deletedImportMatches[raw.id],hash);
+  await next.restoreEntries([imported]);await next.sync();await independent.sync();
+  assert.deepEqual(independent.snapshot().deletedImportMatches,{});
+});
+
+test('old Windows hosts receive their supported schema while local fingerprints survive reload/acknowledgement',async()=>{
+  const h=harness(),c=h.create();h.controls.legacy=true;await c.init();await c.pair({fingerprint:h.a});
+  const entry=sample({id:'older-server'}),hash=await statementMatch(entry);
+  await c.importEntries([{...entry,label:'Custom name',statementMatch:hash},sample({id:'untracked'})]);await c.sync();
+  assert.equal(h.hosts[h.a].entries.get(entry.id).statementMatch,undefined);
+  assert.equal(c.snapshot().entries.find(e=>e.id===entry.id).statementMatch,hash);
+  await c.deleteEntry(entry.id,1);await c.sync();
+  const reopened=h.create();await reopened.init();await reopened.sync();
+  assert.equal(reopened.snapshot().deletedImportMatches[entry.id],hash);
+});
+
+test('legacy queued manual deletions expose before-values until hashed, and fresh undo tombstones never appear as manual matches',async()=>{
+  const h=harness(),c=h.create();await c.init();await c.pair({fingerprint:h.a});
+  const a=await c.saveEntry(sample({id:'before-value'}));await c.sync();
+  await c.deleteEntry(a.id,1);
+  // Simulate a pre-fingerprint outbox, including restored tabs after upgrade.
+  delete h.store.values.get(c.scope).queue[0].deletedMatch;
+  await c.refreshCache();
+  assert.equal(c.snapshot().pendingDeletedEntries[0].id,a.id);assert.deepEqual(c.snapshot().deletedImportMatches,{});
+  await c.sync();assert.deepEqual(c.snapshot().pendingDeletedEntries,[]);
+  assert.equal(c.snapshot().deletedImportMatches[a.id],await statementMatch(a));
+  const b=sample({id:'undo-me'});const match=await statementMatch(b);
+  await c.importEntries([{...b,statementMatch:match}],{name:'May.csv'});await c.sync();await c.undoLastImport(c.snapshot().lastImport.id);
+  assert.equal(c.snapshot().deletedImportMatches[b.id],undefined);await c.sync();assert.equal(c.snapshot().deletedImportMatches[b.id],undefined);
+});
+
+test('commit rejects unreviewed manual deletion signatures atomically and respects a reviewed repeat group',async()=>{
+  const h=harness(),a=h.create(),b=h.create();await a.init();await b.init();
+  const raw=sample({id:'first-statement'}),hash=await statementMatch(raw);
+  const first=await a.saveEntry({...raw,statementMatch:hash});await b.refreshCache();
+  const reviewed=b.snapshot().deletedImportMatches;
+  await a.deleteEntry(first.id,first.version);
+  const repeats=['new-id','second-repeat'].map(id=>({...raw,id,statementMatch:hash}));
+  await assert.rejects(b.importEntries(repeats,{name:'Overlap.csv',manualDeletionMatches:reviewed}),e=>e.code==='IMPORT_DELETIONS_CHANGED');
+  await b.refreshCache();assert.equal(b.snapshot().entries.length,0);
+  assert.equal(await b.importEntries(repeats,{name:'Overlap.csv',manualDeletionMatches:b.snapshot().deletedImportMatches}),2);
+});
+
+test('automatic identical restores remain distinct from explicit Windows choices and later edits update affected receipts',async()=>{
+  const h=harness(),c=h.create();await c.init();await c.pair({fingerprint:h.a});
+  const a=sample({id:'same-value'}),plan={...c.snapshot().plan,years:44};
+  const r=await c.restoreBackup([a],{name:'Already there',plan,planVersion:0});
+  await h.send('PUT','/api/entries/'+a.id,{entry:{...a,note:''},baseVersion:0,mutationId:'other-device'});
+  await h.send('PUT','/api/plan',{plan,baseVersion:0,mutationId:'other-plan'});
+  await c.sync();assert.equal(c.getRestoreReceipt(r.id).alreadyOnWindows,2);assert.equal(c.getRestoreReceipt(r.id).keptWindows,0);
+  const next=h.create();await next.init();assert.equal(next.getRestoreReceipt(r.id).acknowledged,0);
+  await next.saveEntry({...next.snapshot().entries[0],amountCents:155});await next.savePlan({years:32},1);await next.sync();
+  assert.equal(next.getRestoreReceipt(r.id).alreadyOnWindows,0);assert.equal(next.getRestoreReceipt(r.id).changed,2);
+});
+
+test('an automatic same-plan match consuming no version preserves dependent locally queued edits',async()=>{
+  const h=harness(),c=h.create();await c.init();await c.pair({fingerprint:h.a});
+  await c.savePlan({years:33},0);await c.sync();
+  const receipt=await c.restoreBackup([],{plan:c.snapshot().plan,planVersion:1});
+  await c.savePlan({years:34},2);await c.savePlan({years:35},3);await c.sync();
+  assert.equal(c.snapshot().pending,0);assert.equal(c.snapshot().conflicts.length,0);
+  assert.equal(c.snapshot().plan.years,35);assert.equal(c.snapshot().planVersion,3);
+  assert.equal(c.getRestoreReceipt(receipt.id).changed,1);
+});
+
+test('an old backup restored offline retains the manual tombstone fingerprint across another queued edit and deletion',async()=>{
+  const h=harness(),c=h.create();await c.init();await c.pair({fingerprint:h.a});
+  const source=sample({id:'imp-from-statement'}),match=await statementMatch(source);
+  await c.importEntries([{...source,label:'Corrected receipt',statementMatch:match}]);await c.sync();
+  await c.deleteEntry(source.id,1);await c.sync();
+  await c.restoreEntries([{...source,label:'Different legacy backup label'}]);
+  const restored=c.snapshot().entries[0];assert.equal(restored.statementMatch,match);
+  const edit={...restored,label:'Renamed during restore'};delete edit.statementMatch;
+  await c.saveEntry(edit);await c.deleteEntry(source.id,4);
+  assert.equal(c.snapshot().deletedImportMatches[source.id],match);
+  await c.sync();assert.equal(c.snapshot().deletedImportMatches[source.id],match);
 });

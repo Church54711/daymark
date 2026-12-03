@@ -149,7 +149,7 @@ function identifyType(value) {
 const transferTypes = new Set([
   'xfer','transfer','bank transfer','internal transfer','account transfer','funds transfer','balance transfer',
   'transfer in','transfer out','transfer incoming','transfer outgoing','incoming transfer','outgoing transfer',
-  'credit card payment','card payment','payment transfer','payment to credit card'
+  'credit card payment','payment transfer','payment to credit card'
 ]);
 function transferType(value) {
   return transferTypes.has(cleanHeader(String(value ?? '')));
@@ -205,7 +205,12 @@ export function mapTable(table, mapping = table.mapping) {
   const reason = mappingError(mapping);
   if (reason) throw new Error(reason);
   const records = [], rejected = [];
-  const categoryColumn = table.headers.findIndex(name=>['category','bank category','transaction category'].includes(cleanHeader(name)));
+  const headers = table.headers.map(cleanHeader);
+  const column = names=>headers.findIndex(name=>names.includes(name));
+  const categoryColumn = column(['category','bank category','transaction category']);
+  const transactionIdColumn = column(['fitid','transaction id','transaction identifier','reference id','reference number','transaction reference']);
+  const accountColumn = column(['account id','account identifier','account number','account no','acct id','acctid','acct number','account']);
+  const institutionColumn = column(['institution id','institution','bank id','routing number','bank name']);
   table.rows.forEach((row, index) => {
     const line = table.offsets[index], label = String(row[mapping.label] || '').trim();
     const date = parseDate(row[mapping.date], mapping.dateOrder, mapping.yearHint);
@@ -215,9 +220,20 @@ export function mapTable(table, mapping = table.mapping) {
     if (error) { rejected.push({line,reason:error,example:row.join(' · ').slice(0,120)}); return; }
     const kind = amount > 0 ? 'income' : 'expense';
     const transfer = transferType(row[mapping.type]) || transferType(row[categoryColumn]);
-    records.push({line,sourceKey:'row:' + line,date,label,kind,amountCents:Math.abs(amount),category:suggestCategory(label,kind),transfer});
+    const account = identifier(row[accountColumn]), reference = identifier(row[transactionIdColumn]);
+    // Generic account labels and masked numbers can be shared by unrelated
+    // accounts. Keep those rows individually reviewable through their fingerprint.
+    const scoped = table.hasHeader && account && reference &&
+      !/^(?:(?:my |personal |business )?(?:checking|savings|credit card|debit card|current)(?: account)?|[x*• -]+\d{1,4}|\d{1,4})$/i.test(account);
+    const sourceKey = scoped ? 'csv:' + JSON.stringify([row[institutionColumn] || '',account,reference]) : 'row:' + line;
+    records.push({line,sourceKey,date,label,kind,amountCents:Math.abs(amount),category:suggestCategory(label,kind),transfer});
   });
   return {records,rejected};
+}
+
+function identifier(value) {
+  const text = String(value ?? '').trim();
+  return !text || /^(?:0+|n\/?a|none|null|unknown|[-*•]+)$/i.test(text) ? '' : text;
 }
 
 function decodeEntities(text) {
@@ -252,7 +268,7 @@ export function parseOFX(text) {
       if (!date || !amount || !label || tag(block,'CORRECTACTION')) {
         rejected.push({line,reason:tag(block,'CORRECTACTION') ? 'Bank correction requires manual review' : 'Missing date, description, or amount',example:label}); continue;
       }
-      const kind = amount > 0 ? 'income' : 'expense', fitid = tag(block,'FITID');
+      const kind = amount > 0 ? 'income' : 'expense', fitid = identifier(tag(block,'FITID'));
       const transfer = transferType(tag(block,'TRNTYPE')) || transferText.test(tag(block,'MEMO')) ||
         /<(?:[\w-]+:)?(?:BANKACCTTO|CCACCTTO)(?:\s|>)/i.test(block);
       records.push({line,sourceKey:fitid && account[2] ? 'ofx:' + JSON.stringify([...account,fitid]) : 'row:' + line,
@@ -355,7 +371,9 @@ export function copyMapping(mapping, columnCount) {
   return mappingError(copy) ? null : copy;
 }
 
-export function bulkSelectable(row) { return !row.already && !row.possible && !row.transfer && !row.removed && !row.blocked; }
+export function bulkSelectable(row) {
+  return !row.already && !row.possible && !row.transfer && !row.removed && !row.blocked && !row.possibleRemoval && !row.ambiguousId;
+}
 
 const merchantKey = label => label.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
 export function categoryHistory(entries) {
@@ -376,32 +394,84 @@ export function categoryHistory(entries) {
   return (label,kind)=>kind === 'expense' ? hints.get(merchantKey(label)) : undefined;
 }
 
-const keyFor = row => JSON.stringify([row.date,row.kind,row.amountCents,row.label.toLowerCase().replace(/\s+/g,' ').trim()]);
-export async function prepareImport(records, entries, fileDigest, {
-  history = categoryHistory(entries), manuallyDeletedIds = [], blockedEntryIds = []
-} = {}) {
-  const candidates = await Promise.all(records.map(async raw => {
-    const source = raw.sourceKey.startsWith('ofx:') ? raw.sourceKey : fileDigest + ':' + raw.sourceKey;
-    return {...raw,id:'imp-' + (await digest(source)).slice(0,40)};
+// This exact normalization is shared with the Windows host. Keep the original
+// fingerprint when a merchant, date, or amount is corrected during review.
+export async function statementMatch({date,kind,amountCents,label}) {
+  const normalized = label.replace(/[A-Z]/g,c=>c.toLowerCase())
+    .replace(/[\x09-\x0d\x20]+/g,' ').replace(/^ | $/g,'');
+  return digest([date,kind,String(amountCents),normalized].join('\n'));
+}
+const storedMatch = row=>/^[a-f0-9]{64}$/.test(row.statementMatch) ? row.statementMatch : statementMatch(row);
+const importId = async source=>'imp-' + (await digest(source)).slice(0,40);
+
+export async function deletionMatches({deletedImportMatches={},pendingDeletedEntries=[],undoRestorableIds={}} = {}) {
+  const matches = Object.assign(Object.create(null),deletedImportMatches);
+  await Promise.all(pendingDeletedEntries.map(async entry=>{
+    if (!Object.hasOwn(matches,entry.id)) matches[entry.id] = await storedMatch(entry);
   }));
-  const existing = new Set(entries.map(entry=>entry.id));
-  const exact = new Set(candidates.filter(row=>existing.has(row.id)).map(row=>row.id));
-  const counts = new Map(), seen = new Set(), manuallyDeleted = new Set(manuallyDeletedIds), conflicts = new Set(blockedEntryIds);
-  for (const entry of entries) {
-    if (exact.has(entry.id)) continue;
-    const key = keyFor(entry);
-    counts.set(key,(counts.get(key) || 0) + 1);
-  }
+  for (const id of Object.keys(undoRestorableIds)) delete matches[id];
+  return matches;
+}
+
+function increment(counts, key) { counts.set(key,(counts.get(key) || 0)+1); }
+function claim(counts, key) {
+  const count = counts.get(key) || 0;
+  if (!count) return false;
+  counts.set(key,count-1);
+  return true;
+}
+export async function prepareImport(records, entries, fileDigest, state = {}) {
+  const history = state.history || categoryHistory(entries);
+  const deletedMatches = state.manualDeletionMatches || await deletionMatches(state);
+  const removedIds = new Set([...(state.manuallyDeletedIds || []),...Object.keys(deletedMatches)]);
+  const undoIds = new Set(Object.keys(state.undoRestorableIds || {})), conflicts = new Set(state.blockedEntryIds || []);
+  const live = new Map(await Promise.all(entries.map(async entry=>[entry.id,await storedMatch(entry)])));
+  const knownIds = new Set([...live.keys(),...removedIds,...conflicts,...undoIds]);
+  const sourceCounts = new Map(), assignedBankIds = new Set();
+  const prepared = await Promise.all(records.map(async raw=>{
+    const byBank = raw.sourceKey.startsWith('ofx:') || raw.sourceKey.startsWith('csv:');
+    if (byBank) increment(sourceCounts,raw.sourceKey);
+    const [fileId,bankId,match] = await Promise.all([
+      importId(fileDigest + ':row:' + raw.line),byBank ? importId(raw.sourceKey) : null,statementMatch(raw)
+    ]);
+    return {raw,fileId,bankId,match};
+  }));
+
+  const candidates = prepared.map(({raw,fileId,bankId,match})=>{
+    // Existing exact-file identities include rows created by earlier Daymark
+    // versions. Reuse them for duplicates, deliberate removals, and undo.
+    let id = fileId, ambiguousId = false;
+    if (bankId && !knownIds.has(fileId)) {
+      const repeated = sourceCounts.get(raw.sourceKey)>1;
+      const prior = live.get(bankId) || deletedMatches[bankId];
+      const changed = prior && prior!==match;
+      const matchesKnown = prior===match && !assignedBankIds.has(bankId);
+      if (!changed && (!repeated || matchesKnown)) {
+        id=bankId; assignedBankIds.add(id);
+      } else {
+        // Reused bank references must not hide a second purchase or overwrite
+        // the first. Keep each conflicting line available for individual review.
+        ambiguousId=true;
+      }
+    }
+    return {...raw,id,statementMatch:match,ambiguousId};
+  });
+
+  // Reserve every exact match first, independent of source row order. Each
+  // remaining deleted or live transaction can explain at most one candidate.
+  const exact = new Set(candidates.map(row=>row.id));
+  const deletedCounts = new Map(), liveCounts = new Map();
+  for (const [id,match] of Object.entries(deletedMatches)) if (!exact.has(id)) increment(deletedCounts,match);
+  for (const [id,match] of live) if (!exact.has(id)) increment(liveCounts,match);
   return candidates.map(candidate=>{
-    const key = keyFor(candidate), count = counts.get(key) || 0;
-    const already = exact.has(candidate.id) || seen.has(candidate.id);
-    const removed = manuallyDeleted.has(candidate.id), blocked = conflicts.has(candidate.id);
-    const possible = !already && !removed && !blocked && count > 0;
-    if (possible) counts.set(key,count - 1);
-    seen.add(candidate.id);
+    const {id,statementMatch:match,ambiguousId} = candidate;
+    const already=live.has(id), removed=removedIds.has(id), blocked=conflicts.has(id);
+    const softMatch = !already && !removed && !blocked && !undoIds.has(id);
+    const possibleRemoval = softMatch && claim(deletedCounts,match);
+    const possible = softMatch && !possibleRemoval && claim(liveCounts,match);
     const transfer = candidate.transfer || transferText.test(candidate.label);
     const categoryHint = history(candidate.label,candidate.kind);
-    const flags = {already,possible,transfer,removed,blocked};
+    const flags = {already,possible,possibleRemoval,ambiguousId,transfer,removed,blocked};
     return {...candidate,category:categoryHint || candidate.category,categoryHint,...flags,selected:bulkSelectable(flags)};
   });
 }

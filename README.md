@@ -4,11 +4,13 @@ Daymark is a private USD spending journal for Tina. The Windows app and Android 
 
 ## Get started
 
-1. Open `dist/Daymark.exe` on Windows 10 or 11. Keep it at a stable location. The app uses Edge for its window, with a dedicated local profile, and offers a notification-area menu.
-2. Choose **Add entry** to record a purchase or income. **Import statement** reads CSV, TSV, OFX, QFX, and text-based PDF files locally. Preview dates, amounts and categories before saving. Possible duplicates and transfers require individual selection. The import screen can undo the latest import while preserving entries you edited afterward. CSV or OFX works best for scanned PDFs and statements with running balances.
+1. Open `dist/Daymark.exe` on Windows 10 or 11 as your normal user. Keep it in the same folder when you update it so Windows can recognize the firewall rule for that location. The app uses Edge for its window, with a dedicated local profile, and offers a notification-area menu.
+2. Choose **Add entry** to record a purchase or income. **Import statement** reads CSV, TSV, OFX, QFX, and text-based PDF files locally. Preview dates, amounts and categories before saving. Possible duplicates, transfers and matches to previously removed purchases start unchecked. Select one individually if it represents a separate purchase. The import screen can undo the latest import while preserving entries you edited afterward. For scanned PDFs or statements with running balances, use your bank’s CSV or OFX export when available.
 3. Switch **Month** to **Year** for annual totals. The annual chart compares all twelve months. Select a month to inspect it. Select a category in the spending ring to see its merchants and transactions. **Without housing** makes smaller categories easier to compare.
 4. In **Planner**, enter a dated savings balance, monthly take-home income and typical expenses. A weekly or monthly cutback shows the effect on December 31. **Retirement** models monthly deposits and compound growth at the rate you enter. A 401(k) can include a monthly employer contribution. The projections omit taxes, fees, statutory limits and inflation.
 5. Use **Planner → Monthly budgets** to set monthly limits for categories such as coffee or groceries. **Activity → Monthly regulars** remembers recurring payments and lets you record each one when it happens. You can name your own categories.
+
+For overlapping statements, Daymark remembers a fingerprint when you remove a purchase. If you previously used a development build, deletions already saved by that build may have only an exact-file identifier. Review overlapping exports from that period individually.
 
 ## Sync a phone at home
 

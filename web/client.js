@@ -10,6 +10,19 @@ const unbound = 'android:first-device-ledger';
 const own = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
 const clone = value => JSON.parse(JSON.stringify(value));
 const entryKey = id => 'entry:' + id;
+const validMatch = value => typeof value==='string' && /^[0-9a-f]{64}$/.test(value);
+const importedID = id => id.startsWith('imp-') || id.startsWith('plaid-');
+async function originalMatch(entry) {
+  if (!entry) return undefined;
+  if (validMatch(entry.statementMatch)) return entry.statementMatch;
+  const {statementMatch}=await import('./statement-parser.js');
+  return statementMatch(entry);
+}
+function publicEntry(entry, modernHost) {
+  if (modernHost || !entry?.statementMatch) return entry;
+  const {statementMatch: ignored,...legacy}=entry;
+  return legacy;
+}
 const newLedger = () => ({
   entries: {}, plan: { ...initialPlan }, planVersion: 0, hostId: null,
   queue: [], blocked: {}, lastSync: null,
@@ -139,7 +152,9 @@ function validateEntry(input, id) {
   if (!Number.isSafeInteger(input.amountCents) || input.amountCents < 1 || input.amountCents > maximumCents)
     throw new Error('Enter a positive amount within the supported range.');
   if (!validDate(input.date)) throw new Error('Choose a valid date.');
-  return { id, kind: input.kind, label, category, amountCents: input.amountCents, date: input.date, note };
+  if (input.statementMatch!==undefined && !validMatch(input.statementMatch)) throw new Error('Invalid statement fingerprint.');
+  return { id, kind: input.kind, label, category, amountCents: input.amountCents, date: input.date, note,
+    ...(input.statementMatch?{statementMatch:input.statementMatch}:{}) };
 }
 function validatePlan(input) {
   const plan = { ...initialPlan, ...input };
@@ -178,19 +193,30 @@ function projected(ledger) {
   for (const op of ledger.queue) {
     if (op.key === 'plan') { plan = {...plan,...op.value}; planVersion = op.baseVersion + 1; }
     else if (op.value === null) {delete entries[op.key]; tombstones[op.key]=op.baseVersion+1;}
-    else {entries[op.key] = { ...op.value, version: op.baseVersion + 1 }; delete tombstones[op.key];}
+    else {
+      const original=entries[op.key]?.statementMatch;
+      entries[op.key] = { ...(validMatch(original)?{statementMatch:original}:{}), ...op.value, version: op.baseVersion + 1 };
+      delete tombstones[op.key];
+    }
   }
   return { entries, plan, planVersion, tombstones };
 }
-function commitValue(ledger, op, version) {
+function commitValue(ledger, op, version, deletedMatch) {
   if (op.key === 'plan') { ledger.plan = op.value; ledger.planVersion = version; }
   else {
     ledger.tombstones ||= {}; ledger.undoTombstones ||= {};
+    ledger.deletedImportMatches ||= {};
+    delete ledger.deletedImportMatches[op.key];
     delete ledger.undoTombstones[op.key];
     if (op.value === null) {
       delete ledger.entries[op.key]; ledger.tombstones[op.key]=version;
       if (op.undoOf) ledger.undoTombstones[op.key]={version,mutationId:op.opId};
-    } else { ledger.entries[op.key] = { ...op.value, version }; delete ledger.tombstones[op.key]; }
+      else if (validMatch(deletedMatch)) ledger.deletedImportMatches[op.key]=deletedMatch;
+    } else {
+      const original=ledger.entries[op.key]?.statementMatch;
+      ledger.entries[op.key] = { ...(validMatch(original)?{statementMatch:original}:{}), ...op.value, version };
+      delete ledger.tombstones[op.key];
+    }
   }
 }
 
@@ -209,10 +235,11 @@ function importSummary(ledger, entries) {
 function restoreSummary(record, projection) {
   if (!record) return null;
   const {items:stored,...details}=record;
-  const result={...details,total:0,queued:0,acknowledged:0,conflicts:0,keptWindows:0,changed:0,items:[]};
+  const result={...details,total:0,queued:0,acknowledged:0,alreadyOnWindows:0,conflicts:0,keptWindows:0,changed:0,items:[]};
   for (const item of stored) {
     const version=item.kind==='plan'?projection.planVersion:projection.entries[entryKey(item.id)]?.version;
-    const state=item.state==='acknowledged' && version!==item.version ? 'changed' : item.state;
+    const confirmed=item.state==='acknowledged' || item.state==='alreadyOnWindows';
+    const state=confirmed && version!==item.version ? 'changed' : item.state;
     result.total++; result[state]++;
     result.items.push({kind:item.kind,id:item.id,label:item.label,state,version:item.version});
   }
@@ -226,6 +253,31 @@ function undoRestorations(ledger,tombstones) {
     else delete possible[op.key];
   }
   return Object.fromEntries(Object.entries(possible).filter(([key,info])=>info.version===tombstones[key]));
+}
+
+// An import must see a manual deletion even while it is still in the outbox.
+// Older queues may have captured the row but predate compact fingerprints.
+function deletedImportEvidence(ledger, projection,undoable=undoRestorations(ledger,projection.tombstones)) {
+  const matches={...ledger.deletedImportMatches}, before={}, visible={...ledger.entries};
+  for (const op of ledger.queue) {
+    if (op.key==='plan') continue;
+    const previous=op.before || visible[op.key];
+    const known=op.deletedMatch || previous?.statementMatch || matches[op.key];
+    delete matches[op.key]; delete before[op.key];
+    if (op.value!==null) visible[op.key]=op.value;
+    else {
+      delete visible[op.key];
+      if (!op.undoOf) {
+        if (validMatch(known)) matches[op.key]=known;
+        else if (previous) before[op.key]=previous;
+      }
+    }
+  }
+  const manual=key=>own(projection.tombstones,key) && !projection.entries[key] && !own(undoable,key);
+  return {
+    deletedImportMatches:Object.fromEntries(Object.entries(matches).filter(([key,v])=>manual(key) && validMatch(v)).map(([key,v])=>[key.slice(6),v])),
+    pendingDeletedEntries:Object.entries(before).filter(([key])=>manual(key)).map(([,entry])=>entry),
+  };
 }
 
 // The server limits every write to 64 KiB. Measure UTF-8 bytes so imported
@@ -273,6 +325,7 @@ export class LedgerClient {
       entries: Object.values(entries).sort((a, b) => b.date.localeCompare(a.date) || a.id.localeCompare(b.id)),
       plan, planVersion, status: this.status, pending: this.ledger.queue.length,
       workspaceId:this.scope || null,lastImport:importSummary(this.ledger,entries),
+      ...deletedImportEvidence(this.ledger,projection,undoable),
       lastRestore:restoreSummary(this.ledger.restoreReceipts?.[this.ledger.lastRestoreId],projection),
       manuallyDeletedIds:Object.keys(tombstones).filter(key=>!own(undoable,key)).map(key=>key.slice(6)),
       undoRestorableIds:Object.fromEntries(Object.entries(undoable).map(([key,info])=>[key.slice(6),info.version])),
@@ -467,7 +520,7 @@ export class LedgerClient {
     if (scope === this.scope) { this.ledger = ledger; this.emit(); }
     this.channel?.postMessage(scope);
   }
-  async addChange(key, value, expected) {
+  async addChange(key, value, expected, deletedMatch) {
     let version;
     await this.edit(ledger => {
       if (own(ledger.blocked, key)) throw new Error('Resolve the existing sync conflict first.');
@@ -476,8 +529,14 @@ export class LedgerClient {
       if (expected !== undefined && expected !== baseVersion) throw new Error('This item changed. Reopen it to edit the latest version.');
       if (value === null && !baseVersion) throw new Error('This transaction was already removed.');
       if (key==='plan') value=validatePlan({...current.plan,...value});
+      else if(value && current.entries[key]?.statementMatch) {
+        const original=current.entries[key].statementMatch;
+        if (value.statementMatch && value.statementMatch!==original) throw new Error('The original statement fingerprint cannot be changed.');
+        value.statementMatch=original;
+      }
       const op={opId:this.uuid(),key,value,baseVersion};
       if (key==='plan' || value===null) op.before=key==='plan'?current.plan:current.entries[key];
+      if (validMatch(deletedMatch)) op.deletedMatch=deletedMatch;
       ledger.queue.push(op);
       version = baseVersion + 1;
     });
@@ -486,13 +545,19 @@ export class LedgerClient {
   }
   async saveEntry(input) {
     const entry = validateEntry(input, input.id || this.uuid());
+    if (!entry.statementMatch && importedID(entry.id)) {
+      const scope=this.scope,ledger=scope && await this.store.read(scope);
+      const prior=ledger && projected(ledger).entries[entryKey(entry.id)];
+      entry.statementMatch=await originalMatch(prior||entry);
+      if(scope!==this.scope) throw new Error('The active ledger changed. Reopen the entry.');
+    }
     const version = await this.addChange(entryKey(entry.id), entry, input.version ?? 0);
     return { ...entry, version };
   }
   // Statement imports are one durable local action, including the final check
   // for rows just added by another window. Existing row IDs retain their edits.
-  async importEntries(inputs, {name} = {}) {
-    const totals=await this.queueImported(inputs,{name,backup:false});
+  async importEntries(inputs, {name,manualDeletionMatches} = {}) {
+    const totals=await this.queueImported(inputs,{name,backup:false,manualDeletionMatches});
     return totals.added+totals.restored;
   }
   async restoreEntries(inputs) { return this.queueImported(inputs,{backup:true}); }
@@ -504,11 +569,37 @@ export class LedgerClient {
   getRestoreReceipt(id) {
     return clone(restoreSummary(this.ledger.restoreReceipts?.[id],projected(this.ledger)));
   }
-  async queueImported(inputs,{name,backup,receipt}) {
+  async queueImported(inputs,{name,backup,receipt,manualDeletionMatches}) {
     const entries=inputs.map(input=>validateEntry(input,input.id));
     const result={added:0,restored:0,skipped:0};
+    const scope=this.scope;
+    await Promise.all(entries.filter(e=>!e.statementMatch && importedID(e.id)).map(async e=>{e.statementMatch=await originalMatch(e);}));
+    const sourceMatches=new Set(entries.map(e=>e.statementMatch).filter(Boolean));
+    let reviewedPending;
+    if (manualDeletionMatches && sourceMatches.size) {
+      const latest=await this.store.read(scope);
+      const pending=deletedImportEvidence(latest,projected(latest)).pendingDeletedEntries;
+      reviewedPending=new Map(await Promise.all(pending.map(async e=>[JSON.stringify([e.id,e.date,e.kind,e.amountCents,e.label]),await originalMatch(e)])));
+    }
     await this.edit(ledger=>{
       const current=projected(ledger), seen=new Set(Object.keys(current.entries));
+      if(scope!==this.scope) throw new Error('The active ledger changed. Reopen the import.');
+      const evidence=deletedImportEvidence(ledger,current);
+      if (reviewedPending) {
+        const matches=Object.entries(evidence.deletedImportMatches);
+        const stale=()=>{
+          const error=new Error('A ledger deletion changed. Review the statement matches again.');
+          error.code='IMPORT_DELETIONS_CHANGED'; throw error;
+        };
+        for (const e of evidence.pendingDeletedEntries) {
+          const match=reviewedPending.get(JSON.stringify([e.id,e.date,e.kind,e.amountCents,e.label]));
+          if (!match) stale();
+          matches.push([e.id,match]);
+        }
+        for(const [id,match] of matches) {
+          if(sourceMatches.has(match) && (!own(manualDeletionMatches,id) || manualDeletionMatches[id]!==match)) stale();
+        }
+      }
       const latest=new Map(ledger.queue.map(op=>[op.key,op]));
       const manifest=name ? {id:this.uuid(),name:String(name).slice(0,255),createdAt:new Date().toISOString(),items:{}} : null;
       const record=receipt ? {id:this.uuid(),name:String(receipt.name).slice(0,255),createdAt:new Date().toISOString(),items:[],planQueued:false} : null;
@@ -526,6 +617,9 @@ export class LedgerClient {
         // Ordinary statement reimports may revive only the exact deletion
         // caused by undo. A backup explicitly restores any observed tombstone.
         if (seen.has(key) || ledger.blocked[key] || (version && !backup && undo?.version!==version)) {result.skipped++;continue;}
+        // The host restores the original source fingerprint from a manual
+        // tombstone. Carry it in the offline projection before the first sync.
+        if (version && own(evidence.deletedImportMatches,entry.id)) entry.statementMatch=evidence.deletedImportMatches[entry.id];
         const op={opId:this.uuid(),key,value:entry,baseVersion:version};
         if (backup) op.backup=true;
         if (version) {op.restore=true;if(!backup) op.restoreOf=undo.mutationId;}
@@ -546,7 +640,7 @@ export class LedgerClient {
         ledger.restoreReceipts[record.id]=record; ledger.lastRestoreId=record.id;
         result.summary=restoreSummary(record,projected(ledger));
       }
-    });
+    },scope);
     if (result.added+result.restored || receipt?.plan!==undefined) this.schedule();
     return result;
   }
@@ -576,7 +670,16 @@ export class LedgerClient {
     });
     this.schedule(); return result;
   }
-  async deleteEntry(id, version) { await this.addChange(entryKey(id), null, version); }
+  async deleteEntry(id, version) {
+    const scope=this.scope,key=entryKey(id);
+    const stored=scope && await this.store.read(scope);
+    if (!stored) throw new Error('Open this ledger first.');
+    const current=projected(stored).entries[key];
+    if (!current) throw new Error('This transaction was already removed.');
+    const deletedMatch=await originalMatch(current);
+    if (scope!==this.scope) throw new Error('The active ledger changed. Reopen the entry.');
+    await this.addChange(key,null,version ?? current?.version,deletedMatch);
+  }
   async savePlan(plan, version) { return this.addChange('plan', plan, version); }
   request(method, path, body) { return this.send(method, path, body, this.token); }
   serialized(fn) {
@@ -634,6 +737,19 @@ export class LedgerClient {
   }
   async pull(scope,remote) {
     const server=remote||await this.remoteState();
+    const modern=own(server,'deletedImportMatches');
+    if (modern && (!server.deletedImportMatches || typeof server.deletedImportMatches!=='object' || Array.isArray(server.deletedImportMatches) ||
+      Object.values(server.deletedImportMatches).some(hash=>!validMatch(hash)))) throw new Error('Windows returned invalid deletion fingerprints.');
+    if (server.entries.some(e=>e.statementMatch!==undefined && !validMatch(e.statementMatch))) throw new Error('Windows returned an invalid statement fingerprint.');
+    const previous=this.ledger;
+    // A pre-upgrade host can tell us that a known row was deleted without
+    // recording its hash. Derive one only from its immediately preceding version.
+    const inferred=new Map();
+    await Promise.all(Object.entries(server.tombstones||{}).map(async([id,version])=>{
+      const key=entryKey(id), row=previous.entries[key];
+      if (row?.version===version-1 && !own(server.undoTombstones||{},id) && !own(server.deletedImportMatches||{},id))
+        inferred.set(key,await originalMatch(row));
+    }));
     await this.edit(ledger => {
       if ((this.authorizedHost && this.authorizedHost !== server.hostId) || (ledger.hostId && ledger.hostId !== server.hostId)) {
         this.identityMismatch=this.platform==='android';
@@ -642,10 +758,26 @@ export class LedgerClient {
       ledger.hostId = server.hostId;
       this.identityMismatch=false;
       if (this.platform==='android' && server.discovery?.hostLabel) ledger.peer={...ledger.peer,label:server.discovery.hostLabel};
-      ledger.entries = Object.fromEntries(server.entries.map(entry => [entryKey(entry.id), entry]));
+      const priorEntries=ledger.entries, priorTombstones=ledger.tombstones||{},priorMatches=ledger.deletedImportMatches||{};
+      ledger.entries = Object.fromEntries(server.entries.map(entry => {
+        const key=entryKey(entry.id), original=priorEntries[key]?.statementMatch;
+        return [key,!entry.statementMatch && validMatch(original)?{...entry,statementMatch:original}:entry];
+      }));
       ledger.supportsRecovery = server.supportsRecovery===true;
+      ledger.supportsImportMatches=modern;
+      ledger.supportsPlanMutationIds=server.supportsPlanMutationIds===true;
       if (server.tombstones) ledger.tombstones=Object.fromEntries(Object.entries(server.tombstones).map(([id,version])=>[entryKey(id),version]));
+      else if (ledger.tombstones) for(const key of Object.keys(ledger.entries)) delete ledger.tombstones[key];
       if (server.undoTombstones) ledger.undoTombstones=Object.fromEntries(Object.entries(server.undoTombstones).map(([id,info])=>[entryKey(id),info]));
+      const matches={};
+      for (const [key,version] of Object.entries(ledger.tombstones||{})) {
+        if(ledger.undoTombstones?.[key]?.version===version) continue;
+        const id=key.slice(6);
+        const hash=(own(server.deletedImportMatches||{},id)?server.deletedImportMatches[id]:null) ||
+          (priorTombstones[key]===version?priorMatches[key]:null) || inferred.get(key);
+        if(validMatch(hash))matches[key]=hash;
+      }
+      ledger.deletedImportMatches=matches;
       ledger.plan = { ...initialPlan, ...server.plan, monthlyLimits:server.plan.monthlyLimits||{}, recurringEntries:server.plan.recurringEntries||[] };
       ledger.planVersion = server.planVersion;
       for (const [key, conflict] of Object.entries(ledger.blocked)) {
@@ -661,7 +793,10 @@ export class LedgerClient {
     const plan = op.key === 'plan';
     const path = plan ? '/api/plan' : (op.restore ? '/api/restore/' : '/api/entries/') + op.key.slice('entry:'.length);
     const body = {baseVersion:op.baseVersion};
-    if (op.value !== null) body[plan ? 'plan' : 'entry'] = op.value;
+    if (op.value !== null) body[plan ? 'plan' : 'entry'] = plan ? op.value : publicEntry(op.value,this.ledger.supportsImportMatches);
+    if (plan && op.receiptId && this.ledger.supportsPlanMutationIds) body.mutationId=op.opId;
+    const deletedMatch=op.value===null && !op.undoOf ?
+      op.deletedMatch || await originalMatch(op.before || this.ledger.entries[op.key]) || this.ledger.deletedImportMatches?.[op.key] : undefined;
     if (op.undoOf && !this.ledger.supportsRecovery) throw new Error('Update Daymark on Windows to safely undo this statement import.');
     if (this.ledger.supportsRecovery && !plan && (op.tracked || op.undoOf || op.restore || op.receiptId)) {
       body.mutationId=op.opId;
@@ -675,8 +810,9 @@ export class LedgerClient {
     }
     try {
       const result = await this.request(op.value === null ? 'DELETE' : 'PUT', path, body);
-      if (!Number.isSafeInteger(result.version) || result.version < 1) throw new Error('Windows did not confirm the saved version.');
-      return {op, version:result.version, existing:result.existing===true};
+      const minimum=plan && result.existing===true ? 0 : 1;
+      if (!Number.isSafeInteger(result.version) || result.version < minimum) throw new Error('Windows did not confirm the saved version.');
+      return {op, version:result.version, existing:result.existing===true, deletedMatch};
     } catch (error) {
       if (![400, 404, 409, 422].includes(error.status)) throw error;
       return {op, error:error.message, version:error.data?.version, deleted:error.data?.deleted, status:error.status};
@@ -699,9 +835,19 @@ export class LedgerClient {
         const isSource=item?.mutationId===op.opId;
         const isUndo=op.undoOf && item?.mutationId===op.undoOf;
         if (!receipt.error) {
-          commitValue(ledger, op, receipt.version);
+          commitValue(ledger, op, receipt.version,receipt.deletedMatch);
           const restored=receiptItems.get(op.receiptId)?.get(op.receiptItem);
-          if (restored) {restored.state=receipt.existing?'keptWindows':'acknowledged';restored.version=receipt.version;}
+          if (restored) {restored.state=receipt.existing?'alreadyOnWindows':'acknowledged';restored.version=receipt.version;}
+          if(op.key==='plan' && receipt.existing && receipt.version===op.baseVersion) {
+            // An unchanged plan consumes no server version. Only shift the
+            // contiguous local edits that predicted a version for this write.
+            let expected=op.baseVersion+1;
+            for(const later of ledger.queue.slice(ledger.queue.indexOf(op)+1)) {
+              if(later.key!=='plan') continue;
+              if(later.baseVersion!==expected) break;
+              later.baseVersion--;expected++;
+            }
+          }
           if (isSource && item.state!=='skipped') {
             if (receipt.existing || !ledger.supportsRecovery) item.state='skipped';
             else if (item.state!=='undoQueued') item.state='saved';
@@ -736,7 +882,7 @@ export class LedgerClient {
     }, scope);
   }
   async sendCreates(ops) {
-    const body={entries:ops.map(op => op.value)};
+    const body={entries:ops.map(op => publicEntry(op.value,this.ledger.supportsImportMatches))};
     if (this.ledger.supportsRecovery && ops.some(op=>op.tracked || op.receiptId)) body.mutationIds=ops.map(op=>op.tracked || op.receiptId?op.opId:'');
     const reply = await this.request('POST','/api/import',body);
     if (!Array.isArray(reply.receipts) || reply.receipts.length !== ops.length) throw new Error('Windows did not confirm the import.');
@@ -766,8 +912,8 @@ export class LedgerClient {
       let supportsImport = true;
       for (const group of writeGroups(batch)) {
         const current = this.ledger;
-        const pending = new Set(current.queue.map(item => item.opId));
-        const ops = group.filter(op => !own(current.blocked,op.key) && pending.has(op.opId));
+        const pending = new Map(current.queue.map(item => [item.opId,item]));
+        const ops = group.map(op=>pending.get(op.opId)).filter(op=>op && !own(current.blocked,op.key));
         if (supportsImport && ops.length > 1) {
           let receipts;
           try { receipts = await this.sendCreates(ops); }

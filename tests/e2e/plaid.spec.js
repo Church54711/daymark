@@ -1,4 +1,4 @@
-import {test,expect,ledgerState} from './host.js';
+import {test,expect,ledgerState,capture} from './host.js';
 
 test('optional Plaid review imports checked rows once and preserves imported entries on disconnect', async ({page,host})=>{
   let connected=false, configured=false, started=false, removed=false;
@@ -39,8 +39,14 @@ test('optional Plaid review imports checked rows once and preserves imported ent
   await click('Preview transactions');
   for (const name of ['Card payment','Credit adjustment','Coffee receipt'])await expect(page.getByRole('checkbox',{name:'Import '+name})).not.toBeChecked();
   await expect(page.getByText(/Possible match · Existing espresso/)).toBeVisible();
+  const category=page.getByRole('combobox',{name:'Category for Corner grocer'});
+  await expect(category).toBeVisible();
+  await category.fill('Picnic');
+  await category.press('Tab');
+  await capture(page,'desktop-bank-review');
   await click('Import selected');
   await expect.poll(async()=>(await ledgerState(page)).entries.length).toBe(3);
+  expect((await ledgerState(page)).entries.find(row=>row.label==='Corner grocer').category.toLowerCase()).toContain('picnic');
   await click('Review bank transactions');await click('Preview transactions');
   await expect(page.getByRole('checkbox',{name:'Import Corner grocer'})).toBeDisabled();
   await expect(page.getByRole('button',{name:'Import selected'})).toBeDisabled();

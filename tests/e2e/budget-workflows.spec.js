@@ -136,6 +136,12 @@ test('monthly category limits persist and react to the selected month', async ({
   await limit.fill('315');
   await button(page,'Update target').click();
   await expect.poll(async ()=>(await ledgerState(page)).plan.monthlyLimits.groceries).toBe(31500);
+  await category.selectOption({label:'Create a category…'});
+  await page.getByLabel('New category name').fill('coffee & TEA');
+  await limit.fill('80');
+  await button(page,'Set target').click();
+  await expect(page.getByRole('alert').filter({hasText:'Choose the existing target to edit it.'})).toBeVisible();
+  expect((await ledgerState(page)).plan.monthlyLimits.coffee).toBe(1000);
 });
 
 test('an archived forecast clearly identifies its year and can be updated from Overview',async ({page,host})=>{

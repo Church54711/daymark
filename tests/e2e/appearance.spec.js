@@ -120,9 +120,25 @@ test('desktop appearance follows the system and persists custom color, layout an
     const heading = page.locator(title).first();
     await expect(heading).toBeVisible();
     await readable(heading);
+    if (route === 'Ask AI') {
+      await button(page,'Small cutbacks').click();
+      const category=page.getByRole('combobox',{name:'Cutback category'});
+      await expect(category).toBeVisible();
+      await readable(category);
+    }
     await fits(page);
   }
   await capture(page, 'desktop-dark-connections');
+  await button(page,'Set up agent access').click();
+  const permissions=page.getByRole('dialog');
+  for (const choice of ['Analysis only','Read and edit']) {
+    await permissions.getByRole('radio',{name:choice,exact:true}).check();
+    for (const text of await permissions.locator('.cx-agent-option strong, .cx-agent-option small').all()) {
+      await readable(text);
+    }
+  }
+  await capture(page,'desktop-dark-agent-permissions');
+  await button(permissions,'Cancel').click();
   await navigate(page, 'Overview');
   dialog = await appearance(page);
   await expect(dialog.getByLabel('Custom accent color', { exact: true })).toHaveValue('#953f87');

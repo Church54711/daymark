@@ -22,19 +22,24 @@ import (
 const maxMoney = int64(100_000_000_000_000)
 
 var validRecordID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,80}$`)
+var validStatementMatch = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 type ledgerEntry struct {
-	ID          string `json:"id"`
-	Kind        string `json:"kind"`
-	Label       string `json:"label"`
-	Category    string `json:"category"`
-	AmountCents int64  `json:"amountCents"`
-	Date        string `json:"date"`
-	Note        string `json:"note,omitempty"`
-	Version     int64  `json:"version"`
+	ID             string `json:"id"`
+	Kind           string `json:"kind"`
+	Label          string `json:"label"`
+	Category       string `json:"category"`
+	AmountCents    int64  `json:"amountCents"`
+	Date           string `json:"date"`
+	Note           string `json:"note,omitempty"`
+	StatementMatch string `json:"statementMatch,omitempty"`
+	Version        int64  `json:"version"`
 }
 
 func (e *ledgerEntry) validate(id string) error {
+	if e.StatementMatch != "" && !validStatementMatch.MatchString(e.StatementMatch) {
+		return errors.New("The statement match must be a lowercase SHA-256 digest.")
+	}
 	if e.ID != id || !validRecordID.MatchString(id) {
 		return errors.New("The entry ID must match its URL.")
 	}
@@ -129,10 +134,11 @@ func (p *savingsPlan) validate() error {
 }
 
 type entryRecord struct {
-	Entry        *ledgerEntry `json:"entry,omitempty"`
-	Version      int64        `json:"version"`
-	MutationID   string       `json:"mutationId,omitempty"`
-	UndoDeletion bool         `json:"undoDeletion,omitempty"`
+	Entry              *ledgerEntry `json:"entry,omitempty"`
+	Version            int64        `json:"version"`
+	MutationID         string       `json:"mutationId,omitempty"`
+	UndoDeletion       bool         `json:"undoDeletion,omitempty"`
+	DeletedImportMatch string       `json:"deletedImportMatch,omitempty"`
 }
 
 type pairedDevice struct {
@@ -143,15 +149,16 @@ type pairedDevice struct {
 }
 
 type ledgerFile struct {
-	SyncEnabled bool                    `json:"syncEnabled,omitempty"`
-	Schema      int                     `json:"schema"`
-	HostID      string                  `json:"hostId"`
-	Entries     map[string]entryRecord  `json:"entries"`
-	Plan        savingsPlan             `json:"plan"`
-	PlanVersion int64                   `json:"planVersion"`
-	Devices     map[string]pairedDevice `json:"devices"`
-	AgentToken  string                  `json:"agentToken,omitempty"`
-	AgentScope  string                  `json:"agentScope,omitempty"`
+	SyncEnabled    bool                    `json:"syncEnabled,omitempty"`
+	Schema         int                     `json:"schema"`
+	HostID         string                  `json:"hostId"`
+	Entries        map[string]entryRecord  `json:"entries"`
+	Plan           savingsPlan             `json:"plan"`
+	PlanVersion    int64                   `json:"planVersion"`
+	PlanMutationID string                  `json:"planMutationId,omitempty"`
+	Devices        map[string]pairedDevice `json:"devices"`
+	AgentToken     string                  `json:"agentToken,omitempty"`
+	AgentScope     string                  `json:"agentScope,omitempty"`
 }
 
 type ledgerStore struct {

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { annualMonths, annualChart } from "../web/annual.js";
-import { cat, expenseCategoryName } from "../web/ledger-ui.js";
+import { cat, chartSwatches, expenseCategoryName } from "../web/ledger-ui.js";
 import { occurrence } from "../web/regulars.js";
 
 test("annual spending covers all twelve months and only the selected year's expenses", () => {
@@ -67,4 +67,12 @@ test("custom category names reuse existing labels and have stable theme-aware sw
   assert.equal(expenseCategoryName("Pet supplies", choices), "Pet supplies");
   assert.equal(cat("Books")[1], cat("books")[1]);
   assert.notEqual(cat("Books")[1], cat("Art supplies")[1]);
+});
+
+test("colliding custom categories have distinct ring and legend colors regardless of spending order", () => {
+  const keys = ["Household", "Cleaning", "coffee"];
+  const colors = chartSwatches(keys);
+  assert.notEqual(colors.get("Cleaning"), colors.get("Household"));
+  assert.equal(colors.get("coffee"), cat("coffee")[1]);
+  assert.deepEqual(colors, chartSwatches(keys.toReversed()));
 });

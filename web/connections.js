@@ -1,4 +1,4 @@
-import {backupDue, computerAddress, makeBackup, pairingLink, parsePairing, previewBackup, readBackup, recoveryExport, restoreOutcome, transactionCSV} from './connections-data.js';
+import {backupDue, computerAddress, formerLedgerTitle, makeBackup, pairingLink, parsePairing, previewBackup, readBackup, recoveryExport, recoveryPreview, restoreOutcome, transactionCSV} from './connections-data.js';
 
 const icons = {
   devices: '<rect x="2" y="4" width="15" height="12" rx="2"/><path d="M5 20h8m-4-4v4"/><rect x="15" y="10" width="7" height="11" rx="1.5"/>',
@@ -219,7 +219,7 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
     const pending = count ? ' The phone holds ' + plural(count,'pending change') + ' for this Windows ledger. Reconnect to its original identity to send them.' : '';
     const scope=client.snapshot().workspaceId;
     dialog('Unpair this phone?',panel(para('This phone will stop syncing. Its local copy stays available in Ledger recovery.' + pending),
-      actions(button('Export recovery file',()=>saveRecovery(scope)),button('Cancel',closeDialog),button('Unpair phone',async()=>{
+      actions(button('Export detailed recovery file',()=>saveRecovery(scope)),button('Cancel',closeDialog),button('Unpair phone',async()=>{
       await client.unpair(); closeDialog(); toast('Phone unpaired.');
     },'cx-danger'))));
   },'cx-subtle');
@@ -318,9 +318,9 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
   const receiptDetails = button('View restore details',()=>{
     const receipt=client.snapshot().lastRestore;
     if (!receipt) return;
-    const labels={queued:'Waiting',acknowledged:'Confirmed on Windows',conflicts:'Needs review',keptWindows:'Kept Windows version',changed:'Superseded by a later change'};
+    const labels={queued:'Waiting',acknowledged:'Confirmed on Windows',alreadyOnWindows:'Already on Windows (identical)',conflicts:'Needs review',keptWindows:'You kept the Windows version',changed:'Superseded by a later change'};
     const items=el('ul','cx-receipt-items');
-    const priority={conflicts:0,keptWindows:1,changed:2,queued:3,acknowledged:4};
+    const priority={conflicts:0,keptWindows:1,changed:2,queued:3,acknowledged:4,alreadyOnWindows:5};
     const ordered=[...(receipt.items || [])].sort((a,b)=>(priority[a.state]??0)-(priority[b.state]??0));
     let index=0;
     const more=button('Show more changes',appendPage,'cx-subtle');
@@ -383,7 +383,7 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
   const saveContext={client,notify:toast,openDialog:dialog,closeDialog};
   if (!demo) backups.append(lastBackup,picker,actions(button('Export backup',()=>exportLedger(saveContext)),button('Restore backup',()=>picker.click(),'cx-subtle'),button('Export transactions CSV',()=>exportLedger(saveContext,'csv'),'cx-subtle')),restoreNote,receiptDetails);
 
-  const recoveryCard = section('Ledger recovery','archive','Open the phone copy of a current or former ledger to export its entries and waiting changes.');
+  const recoveryCard = section('Ledger recovery','archive','Review entries and waiting changes saved on this phone, including ledgers from earlier pairings.');
   const recoveryRows = group('cx-recovery-list');
   recoveryCard.append(recoveryRows);
   let archived=[], recoveryGeneration=0, recoveryScope, rowsKey='';
@@ -395,31 +395,39 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
     const filename='Daymark-'+(portable?'portable-backup-':'phone-recovery-')+dateKey()+'.json';
     const result=await request('POST','/native/export',{filename,mimeType:'application/json',text:JSON.stringify(content,null,2)});
     if (!result?.saved) throw Error('Android did not confirm that the file was saved.');
-    toast(portable?'Portable backup saved.':'Recovery file saved with its waiting changes.');
+    toast(portable?'Portable backup saved.':'Detailed recovery file saved.');
   }
   async function recoveryOptions(scope,label) {
     const archive=await client.exportRecovery(scope);
     if (!active) return;
-    const all=archive.pendingOperations || [];
-    const stats=el('dl','cx-recovery-stats');
-    const counts=[
-      ['Entries',archive.entries.length],
-      ['Waiting additions or restores',all.filter(op=>op.operation==='create'||op.operation==='restore').length],
-      ['Waiting edits',all.filter(op=>op.operation==='update').length],
-      ['Waiting deletions',all.filter(op=>op.operation==='delete').length],
-      ['Waiting plan changes',all.filter(op=>op.operation==='plan').length],
-      ['Unresolved conflicts',Object.keys(archive.conflicts || {}).length],
-    ];
-    for (const [name,n] of counts) stats.append(el('dt',null,name),el('dd',null,String(n)));
-    dialog('Phone ledger recovery',panel(el('strong',null,label),stats,
-      para('The recovery file contains the entries, plan, pending edits, deletions and conflict details for this ledger. Keep this file private.'),
-      actions(button('Export recovery file',()=>saveRecovery(scope),'cx-primary')),
-      para('For a reviewed restore in Daymark, export a portable backup of the current entries and plan. Pending requests to delete entries remain in the recovery file.'),
-      actions(button('Export portable backup',()=>saveRecovery(scope,true)),button('Done',closeDialog,'cx-subtle'))));
+    const {items,total}=recoveryPreview(archive);
+    const conflicts=Object.keys(archive.conflicts || {}).length;
+    const lastSync=archive.lastSync && dateText(archive.lastSync);
+    const facts=[plural(archive.entries.length,'entry'),lastSync?'Last synced '+lastSync:'No previous sync recorded'];
+    if (conflicts) facts.push(plural(conflicts,'unresolved conflict'));
+    const summary=group('cx-recovery-summary',el('strong',null,label),para(facts.join(' · ')));
+    const waiting=el('section','cx-recovery-preview');
+    waiting.append(el('h3',null,'Waiting changes'));
+    if (total) {
+      const list=el('ul','cx-recovery-items');
+      list.setAttribute('aria-label','Waiting changes');
+      for (const item of items) {
+        const row=el('li');
+        row.append(el('strong',null,item.title),el('span',null,item.detail));
+        list.append(row);
+      }
+      waiting.append(list);
+      if (total>items.length) waiting.append(para('Showing the first '+items.length+' of '+total+' waiting changes. The detailed recovery file includes all '+total+'.'));
+    } else waiting.append(para('No changes waiting for Windows.'));
+    const portable=group('cx-export-choice',button('Export portable backup',()=>saveRecovery(scope,true),'cx-primary'),
+      para('Choose this JSON file in Restore backup to review the entries and savings plan. It contains the phone’s current values.'));
+    const detailed=group('cx-export-choice',button('Export detailed recovery file',()=>saveRecovery(scope)),
+      para('Save the entries, plan, waiting changes and conflicts for this ledger. This file records pending deletions and edits for inspection.'));
+    dialog('Phone ledger recovery',panel(summary,waiting,group('cx-recovery-exports',portable,detailed),para('Both files contain private financial details.'),actions(button('Done',closeDialog,'cx-subtle'))));
   }
   function paintRecovery(state) {
     if (!android || demo) { recoveryCard.hidden=true; return; }
-    const key=JSON.stringify([state.workspaceId,state.paired,state.pending,state.entries.length,state.planVersion,archived]);
+    const key=JSON.stringify([state.workspaceId,state.paired,state.pending,state.entries.length,state.planVersion,state.lastSync,archived]);
     if (key===rowsKey) return;
     rowsKey=key;
     const hasCurrent=state.workspaceId && (state.paired||state.entries.length||state.pending||state.planVersion);
@@ -427,14 +435,19 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
     recoveryRows.replaceChildren();
     function add(id,title,detail) {
       const copy=group('cx-device-copy',el('strong',null,title),el('small',null,detail));
-      recoveryRows.append(group('cx-row',copy,button('Open recovery options',()=>recoveryOptions(id,title))));
+      copy.id='cx-ledger-summary-'+recoveryRows.childElementCount;
+      const open=button('Open recovery options',()=>recoveryOptions(id,title));
+      open.setAttribute('aria-describedby',copy.id);
+      open.setAttribute('aria-haspopup','dialog');
+      recoveryRows.append(group('cx-row',copy,open));
     }
-    if (hasCurrent) add(state.workspaceId,'Current phone ledger',plural(state.entries.length,'entry')+' · '+plural(state.pending,'waiting change'));
+    function detail(entries,pending,lastSync) {
+      const date=lastSync && dateText(lastSync);
+      return [plural(entries,'entry'),plural(pending,'waiting change'),date?'Last synced '+date:'No previous sync recorded'].join(' · ');
+    }
+    if (hasCurrent) add(state.workspaceId,'Current phone ledger',detail(state.entries.length,state.pending,state.lastSync));
     for (const item of archived) {
-      const suffix=(item.hostId || item.id || '').slice(-8);
-      const title='Former ledger'+(item.label?' · '+item.label:'')+(suffix?' · '+suffix:'');
-      const detail=[item.entryCount+' entries',plural(item.pending,'waiting change'),item.lastSync?'Last checked '+dateText(item.lastSync,true):''].filter(Boolean).join(' · ');
-      add(item.id,title,detail);
+      add(item.id,formerLedgerTitle(item),detail(item.entryCount,item.pending,item.lastSync));
     }
   }
   async function loadRecovery(state) {
@@ -638,7 +651,7 @@ export function mountConnections(container, {client,notify,openDialog,closeDialo
     };
     dialog('This pairing has a new identity',panel(para('A restored or reinstalled copy of Daymark on the same computer can have a new identity. Another computer can also have a different identity. Check the address on the Windows screen before choosing a new pairing.'),
       para('Your phone retains '+plural(original.entries.length,'entry')+' and '+pending+' for its current ledger. Export the recovery file to preserve its entries, pending edits, deletions and plan.'),
-      hints,actions(button('Export recovery file',()=>saveRecovery(scope),'cx-primary'),button('Keep current pairing',closeDialog),button('Review new pairing',proceed,'cx-subtle'))));
+      hints,actions(button('Export detailed recovery file',()=>saveRecovery(scope),'cx-primary'),button('Keep current pairing',closeDialog),button('Review new pairing',proceed,'cx-subtle'))));
   }
   async function mobileAddress(initial) {
     const previous = await request('GET','/native/status');

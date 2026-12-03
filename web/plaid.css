@@ -23,21 +23,25 @@
   border-top: 1px solid var(--line, #d6ded5);
 }
 .plaid-row {
-  display: flex;
+  display: grid;
+  grid-template-columns: 1.1rem minmax(0, 1fr) minmax(7rem, 11rem) max-content;
+  grid-template-areas: "check merchant category amount";
   align-items: center;
-  gap: 0.8rem;
+  gap: 0.5rem 0.8rem;
   min-height: 3.7rem;
   padding: 0.5rem 0;
   border-bottom: 1px solid var(--line, #d6ded5);
-  cursor: pointer;
 }
-.plaid-row input {
+.plaid-row input[type="checkbox"] {
+  grid-area: check;
   height: 1.1rem;
   width: 1.1rem;
   flex: none;
   accent-color: var(--accent);
 }
 .plaid-row-label {
+  grid-area: merchant;
+  cursor: pointer;
   display: grid;
   gap: 0.15rem;
   overflow-wrap: anywhere;
@@ -46,9 +50,32 @@
   font-weight: 650;
 }
 .plaid-value {
-  margin-left: auto;
+  grid-area: amount;
+  text-align: end;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+}
+.plaid-category {
+  grid-area: category;
+  display: grid;
+  gap: 0.15rem;
+  min-width: 0;
+}
+.plaid-category-label {
+  color: var(--muted);
+  font-size: .75rem;
+}
+.plaid-category-static { overflow-wrap: anywhere; }
+.plaid-category-input {
+  width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  font: inherit;
+  font-size: .88rem;
+  background: var(--input-bg);
+  color: var(--ink);
+  border: 1px solid var(--input-line);
+  border-radius: 7px;
 }
 .plaid-link {
   color: var(--accent-text);
@@ -61,6 +88,10 @@
     grid-template-columns: 1fr;
   }
   .plaid-row {
-    gap: 0.5rem;
+    grid-template-areas: "check merchant amount" ". category category";
+    grid-template-columns: 1.1rem minmax(0, 1fr) max-content;
+    row-gap: .3rem;
+    padding-block: .7rem;
   }
+  .plaid-category { grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: .5rem; }
 }

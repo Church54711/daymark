@@ -66,19 +66,41 @@ export const categories = {
   other: ["Other", "var(--swatch-other, #a6a8a0)"],
   income: ["Income", "var(--swatch-income, #46785d)"],
 };
+function categoryHue(name) {
+  let hash = 2166136261;
+  for (const letter of name.toLowerCase())
+    hash = Math.imul(hash ^ letter.codePointAt(0), 16777619);
+  return (hash >>> 0) % 360;
+}
+function customSwatch(hue) {
+  return `hsl(${hue} var(--custom-saturation,36%) var(--custom-lightness,43%))`;
+}
 export function cat(key) {
   if (Object.hasOwn(categories, key)) return categories[key];
   if (!key) return categories.other;
   const name = String(key);
-  let hash = 2166136261;
-  for (const letter of name.toLowerCase())
-    hash = Math.imul(hash ^ letter.codePointAt(0), 16777619);
-  return [
-    name,
-    "hsl(" +
-      ((hash >>> 0) % 360) +
-      " var(--custom-saturation,36%) var(--custom-lightness,43%))",
-  ];
+  return [name, customSwatch(categoryHue(name))];
+}
+export function chartSwatches(keys) {
+  const colors = new Map();
+  const custom = [];
+  for (const key of new Set(keys)) {
+    if (Object.hasOwn(categories, key)) colors.set(key, categories[key][1]);
+    else custom.push(key);
+  }
+  // Keep colors stable when spending ranks change. Reserve nearby hues so two
+  // custom categories are distinguishable even if their names hash alike.
+  const reserved = new Set();
+  const spacing = Math.max(1, Math.min(32, Math.floor(180 / custom.length)));
+  for (const key of custom.sort()) {
+    let hue = categoryHue(key);
+    for (let tries = 0; reserved.has(hue) && tries < 359; tries++)
+      hue = (hue + 137) % 360;
+    colors.set(key, customSwatch(hue));
+    for (let delta = 1 - spacing; delta < spacing; delta++)
+      reserved.add((hue + delta + 360) % 360);
+  }
+  return colors;
 }
 export function esc(value) {
   return String(value ?? "").replace(

@@ -236,3 +236,18 @@ func TestPlaidRequiresInteractiveWindowsSession(t *testing.T) {
 		}
 	}
 }
+func TestPlaidTransferCategoryMatchesImportDirection(t *testing.T) {
+	for _, direction := range []struct {
+		amount float64
+		want   string
+	}{
+		{-150, "income"}, {150, "other"},
+	} {
+		row := plaidTransaction{Amount: direction.amount}
+		row.Category.Primary = "TRANSFER_IN"
+		got, transfer := classifyPlaid(row)
+		if got != direction.want || !transfer {
+			t.Fatalf("transfer %v mapped to %q (flag %v)", direction.amount, got, transfer)
+		}
+	}
+}

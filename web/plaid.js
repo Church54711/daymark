@@ -1,4 +1,6 @@
 import { openImport } from './imports.js';
+import { cat, expenseCategoryKeys, expenseCategoryName } from './ledger-ui.js';
+import { categoryHistory, suggestCategory } from './statement-parser.js';
 
 const money = new Intl.NumberFormat('en-US', {style:'currency',currency:'USD'});
 const shortDate = new Intl.DateTimeFormat('en-US', {month:'short', day:'numeric', year:'numeric'});
@@ -15,18 +17,36 @@ const input = type => { const node=element('input','cx-input'); node.type=type; 
 const localDay = date => [date.getFullYear(),String(date.getMonth()+1).padStart(2,'0'),String(date.getDate()).padStart(2,'0')].join('-');
 const signature = e => [e.date,e.kind,e.amountCents].join('|');
 export function reviewPlaidRows(rows, entries, {manuallyDeletedIds = [],blockedEntryIds = []} = {}) {
-  const byId = new Set(entries.map(e=>e.id)), byValue = new Map();
+  const savedById = new Map(entries.map(e=>[e.id,e]));
+  const byId = new Set(savedById.keys()), byValue = new Map();
+  const previousCategory = categoryHistory(entries);
   const deleted = new Set(manuallyDeletedIds), conflicts = new Set(blockedEntryIds);
   for (const entry of entries) {
     const key = signature(entry);
     if (!byValue.has(key)) byValue.set(key,entry.label);
   }
-  return rows.map(entry=>{
+  return rows.map(source=>{
+    const existingEntry = savedById.get(source.id);
+    const prior = previousCategory(source.label,source.kind);
+    const supplied = source.category && source.category !== 'other' ? source.category : suggestCategory(source.label,source.kind);
+    const category = source.kind === 'income' ? 'income' : existingEntry?.category || prior || supplied;
+    const entry = {...source,category};
     const existing = byId.has(entry.id), match = byValue.get(signature(entry));
     const removed = deleted.has(entry.id), blocked = conflicts.has(entry.id);
     const locked = existing || removed || blocked;
     byId.add(entry.id);
-    return { entry, existing, match, removed, blocked, locked, selected: !locked && !entry.transfer && !entry.reviewCredit && !match };
+    return { entry, categoryText:cat(category)[0], existing, match, removed, blocked, locked, selected: !locked && !entry.transfer && !entry.reviewCredit && !match };
+  });
+}
+
+export function plaidImportSelection(rows, choices) {
+  const categoryKeys = [...choices];
+  return rows.filter(row => row.selected && !row.locked).map(row => {
+    if (row.entry.kind === 'income') return {...row.entry,category:'income'};
+    const category = expenseCategoryName(row.categoryText,categoryKeys);
+    if (!category) throw Error('Choose an expense category of up to 80 characters for '+row.entry.label+'.');
+    if (!categoryKeys.includes(category)) categoryKeys.push(category);
+    return {...row.entry,category};
   });
 }
 
@@ -146,10 +166,20 @@ export function mountPlaid(container,{client,notify,openDialog,closeDialog}) {
   function review(data, from, through) {
     const state = client.snapshot();
     const rows=reviewPlaidRows(data.rows,state.entries,state), perPage=15;
+    const choices=expenseCategoryKeys(state.entries,state.plan);
+    const datalist=element('datalist');
+    datalist.id='plaid-categories-'+crypto.randomUUID();
+    for(const key of choices) datalist.append(new Option(cat(key)[0]));
     let page=0;
     const summary=copy(''),list=wrap('plaid-list'), nav=actions(), amount=element('p','plaid-count');
     const commit=button('Import selected',async()=>{
-      const chosen=rows.filter(r=>r.selected && !r.locked).map(r=>r.entry);
+      const invalid=rows.findIndex(row => row.selected && !row.locked && row.entry.kind==='expense' && !expenseCategoryName(row.categoryText,choices));
+      if(invalid!==-1){
+        page=Math.floor(invalid/perPage);redraw();
+        const category=list.querySelector('[data-row-index="'+invalid+'"] input[list]');
+        category?.focus();category?.reportValidity();return;
+      }
+      const chosen=plaidImportSelection(rows,choices);
       if(!chosen.length)return;
       const name = 'Plaid · '+config.institution+' · '+from+' to '+through;
       const added=await client.importEntries(chosen,{name});
@@ -163,15 +193,32 @@ export function mountPlaid(container,{client,notify,openDialog,closeDialog}) {
     const checkCount=()=>{const n=rows.filter(r=>r.selected&&!r.locked).length;amount.textContent=n+' selected';commit.disabled=!n;};
     function redraw() {
       list.replaceChildren(); nav.replaceChildren();
-      for (const row of rows.slice(page*perPage,(page+1)*perPage)) {
+      for (const [i,row] of rows.slice(page*perPage,(page+1)*perPage).entries()) {
         const e=row.entry,b=element('input');b.type='checkbox';b.checked=row.selected;b.disabled=row.locked;b.setAttribute('aria-label','Import '+e.label);
         b.onchange=()=>{row.selected=b.checked;checkCount();};
         const note=row.blocked?'Sync conflict':row.removed?'Previously removed':row.existing?'Already in ledger':
-          row.match?'Possible match · '+row.match:row.entry.transfer?'Possible transfer or card payment':row.entry.reviewCredit?'Review credit · imports as income':'';
+          row.match?'Possible match · '+row.match:row.entry.transfer?(e.kind==='income'?'Possible transfer · imports as income':'Possible transfer or card payment'):row.entry.reviewCredit?'Review credit · imports as income':'';
         const label=element('strong','',e.label);const details=element('span','plaid-detail',shortDate.format(new Date(e.date+'T12:00:00'))+(note?' · '+note:''));
-        const description=wrap('plaid-row-label',label,details);
+        b.id=datalist.id+'-row-'+i;
+        const description=element('label','plaid-row-label');
+        description.htmlFor=b.id;description.append(label,details);
         const value=element('span','plaid-value',(e.kind==='income'?'+':'−')+money.format(e.amountCents/100));
-        const rowLabel=element('label','plaid-row');rowLabel.append(b,description,value);list.append(rowLabel);
+        const line=wrap('plaid-row',b,description,value);
+        line.dataset.rowIndex=page*perPage+i;
+        const categoryLabel=element('span','plaid-category-label','Category');
+        if(row.locked || e.kind==='income'){
+          line.append(wrap('plaid-category',categoryLabel,element('span','plaid-category-static',cat(e.category)[0])));
+        } else {
+          const picker=input('text');picker.classList.add('plaid-category-input');
+          picker.setAttribute('list',datalist.id);
+          picker.setAttribute('aria-label','Category for '+e.label);
+          picker.value=row.categoryText;
+          picker.onfocus=()=>picker.select();
+          const validate=()=>{picker.setCustomValidity(expenseCategoryName(picker.value,choices)?'':'Choose or enter an expense category of up to 80 characters.');};
+          picker.oninput=()=>{row.categoryText=picker.value;validate();};
+          validate();line.append(wrap('plaid-category',categoryLabel,picker));
+        }
+        list.append(line);
       }
       if(rows.length>perPage){
         if(page)nav.append(button('Previous',()=>{page--;redraw();}));
@@ -180,10 +227,10 @@ export function mountPlaid(container,{client,notify,openDialog,closeDialog}) {
       }
       checkCount();
     }
-    summary.textContent=rows.length ? 'Choose the entries to add. Possible matches, transfers, and unclassified credits start unchecked.' : 'No posted US-dollar transactions were available in this period.';
+    summary.textContent=rows.length ? 'Choose entries and adjust their categories. Familiar merchants use your ledger history. Possible matches, transfers, and unclassified credits start unchecked.' : 'No posted US-dollar transactions were available in this period.';
     if(data.skipped)summary.textContent+=' '+data.skipped+' pending, unsupported, or incomplete '+(data.skipped===1?'entry was':'entries were')+' omitted.';
     redraw();
-    show('Review '+rows.length+' bank transaction'+(rows.length===1?'':'s'),panel(summary,list,nav,actions(amount,commit,button('Close',closeDialog))),{wide:true});
+    show('Review '+rows.length+' bank transaction'+(rows.length===1?'':'s'),panel(summary,datalist,list,nav,actions(amount,commit,button('Close',closeDialog))),{wide:true});
   }
   const reviewReceipt=button('Review import receipt',()=>openImport({client,openDialog,closeDialog,receiptOnly:true}),'cx-subtle');
   const receiptActions=actions(reviewReceipt);

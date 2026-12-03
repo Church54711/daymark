@@ -47,8 +47,15 @@ function cleanEntry(e) {
       !['expense','income'].includes(e.kind) || !bounded(e.amountCents,1,maxCents) || !validDate(e.date) ||
       !validString(e.label,180) || !e.label.trim() || !validString(e.category,80) || !e.category.trim() ||
       !validString(e.note ?? '',2000)) throw Error('The backup contains an invalid transaction.');
-  return {id:e.id, kind:e.kind, label:e.label.trim(), category:e.category.trim(), amountCents:e.amountCents,
+  const entry = {id:e.id, kind:e.kind, label:e.label.trim(), category:e.category.trim(), amountCents:e.amountCents,
     date:e.date, note:e.note ?? ''};
+  if (Object.hasOwn(e,'statementMatch') && e.statementMatch !== '') {
+    if (typeof e.statementMatch !== 'string' || !/^[0-9a-f]{64}$/.test(e.statementMatch)) {
+      throw Error('The backup contains an invalid statement match on a transaction.');
+    }
+    entry.statementMatch = e.statementMatch;
+  }
+  return entry;
 }
 
 function cleanPlan(plan) {
@@ -118,6 +125,9 @@ export function restoreOutcome(receipt,platform,paired) {
   } else if (receipt.acknowledged > 0) {
     parts.push(changes(receipt.acknowledged) + ' confirmed on Windows.');
   }
+  if (receipt.alreadyOnWindows) {
+    parts.push(receipt.alreadyOnWindows + (receipt.alreadyOnWindows===1 ? ' identical record was' : ' identical records were') + ' already on Windows.');
+  }
   if (receipt.queued) {
     const state = platform === 'android' && !paired ? 'saved on this phone for its original ledger' : 'waiting for Windows confirmation';
     parts.push(changes(receipt.queued) + ' ' + state + '.');
@@ -143,14 +153,63 @@ export function recoveryExport(archive,expectedWorkspace,portable=false) {
     entries,plan,planVersion,pendingOperations,conflicts,tombstones};
 }
 
+export function formerLedgerTitle(item) {
+  const label = String(item.label || '').trim();
+  if (label === 'Unpaired phone ledger') return 'Former phone ledger';
+  // Older clients saved the LAN address or a generated machine name as the label.
+  // These stay in the detailed export for troubleshooting.
+  if (!label || label === item.hostId || label === item.id || label === item.url ||
+      /^(?:https?:|android:|windows:|desktop-[a-z0-9]{7,}|laptop-[a-z0-9]{7,}|(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?$)/i.test(label) ||
+      /^[\da-f-]{16,}$/i.test(label) || ['Previous Windows ledger','Windows computer'].includes(label)) return 'Former Windows ledger';
+  return 'Former ledger · ' + label;
+}
+
+const recoveryMoney = new Intl.NumberFormat(undefined,{style:'currency',currency:'USD'});
+const money = cents => recoveryMoney.format(cents/100);
+const planAmounts = {
+  monthlyIncomeCents:'Monthly income',monthlyExpenseCents:'Monthly expenses',startingCents:'Starting balance',
+  cutCents:'Spending cut',contributionCents:'Monthly contribution',matchCents:'Monthly employer match',retirementCents:'Retirement balance',
+};
+function recoveryItem(op) {
+  const before=op.before, value=op.value;
+  if (op.operation==='plan') {
+    const fields=Object.entries(planAmounts).filter(([key])=>Number.isSafeInteger(value?.[key]) && before?.[key]!==value[key]);
+    const amounts=fields.slice(0,2).map(([key,label])=>label + ' ' + money(value[key]));
+    if (fields.length>2) amounts.push('and more');
+    return {title:'Update savings plan',detail:amounts.join(' · ') || 'Savings and retirement settings'};
+  }
+  const action={create:'Add',update:'Edit',restore:'Restore',delete:'Delete'}[op.operation] || 'Change';
+  const entry=op.operation==='delete' ? before : value;
+  const amount=entry?.amountCents;
+  const kind=entry?.kind==='expense'?'Expense':entry?.kind==='income'?'Income':'';
+  let price=Number.isSafeInteger(amount) ? money(amount) : '';
+  if (price && op.operation==='update' && Number.isSafeInteger(before?.amountCents) && before.amountCents!==amount) {
+    price=money(before.amountCents) + ' to ' + price;
+  }
+  const detail=[kind,price,entry?.date].filter(Boolean).join(' · ');
+  return {title:action + ' ' + (entry?.label || 'transaction'),detail:detail || 'Earlier transaction details unavailable'};
+}
+
+export function recoveryPreview(archive) {
+  const operations=archive.pendingOperations || [];
+  const items=operations.slice(0,5).map(recoveryItem);
+  return {items,total:operations.length};
+}
+
 export function previewBackup(backup, snapshot) {
   const seen = new Map(snapshot.entries.map(e=>[e.id,e]));
   const missing = backup.entries.filter(e=>!seen.has(e.id));
   const fresh = [], deleted = [];
   for (const e of missing) (Object.hasOwn(snapshot.tombstones || {},e.id) ? deleted : fresh).push(e);
   const existing = backup.entries.length - missing.length;
-  const changed = backup.entries.filter(e=>seen.has(e.id) &&
-    JSON.stringify(cleanEntry(seen.get(e.id))) !== JSON.stringify(e)).length;
+  // Statement fingerprints can be absent in older exports. They describe
+  // import provenance and do not count as a user edit in the review.
+  const fields=['kind','label','category','amountCents','date','note'];
+  const changed = backup.entries.filter(entry=>{
+    if (!seen.has(entry.id)) return false;
+    const current=cleanEntry(seen.get(entry.id));
+    return fields.some(field=>current[field]!==entry[field]);
+  }).length;
   // Older backups predate targets and recurring entries. Keep those current
   // fields unless the file explicitly supplied replacements, including {} / [].
   const currentPlan = cleanPlan(snapshot.plan);

@@ -31,7 +31,7 @@ async function withPairedPhone(browser,host,pair,use) {
   } finally { await context.close(); }
 }
 
-test('a restore receipt records the Windows decision after a later deletion conflict', async ({ page, browser, host }) => {
+async function withPendingRestore(page,browser,host,check) {
   const pair=await desktop(page,host);
   await page.evaluate(async e=>{
     const {client}=await import('/client.js'); await client.saveEntry(e); await client.sync();
@@ -51,6 +51,12 @@ test('a restore receipt records the Windows decision after a later deletion conf
     await mobile.locator('input[type=file].cx-file').setInputFiles({name:'Orchard backup.json', mimeType:'application/json',buffer:Buffer.from(JSON.stringify(backup))});
     await button(mobile.getByRole('dialog'),'Restore backup').click();
     await expect.poll(async ()=>(await state(mobile)).pending).toBeGreaterThan(0);
+    await check(mobile,bridge);
+  });
+}
+
+test('a restore receipt records the Windows decision after a later deletion conflict', async ({ page, browser, host }) => {
+  await withPendingRestore(page,browser,host,async (mobile,bridge)=>{
     await page.evaluate(async e=>{
       const {client}=await import('/client.js');
       const restored=await client.request('PUT','/api/restore/'+e.id,{entry:e,baseVersion:2,mutationId:crypto.randomUUID()});
@@ -72,8 +78,29 @@ test('a restore receipt records the Windows decision after a later deletion conf
     expect((await ledgerState(page)).entries).toHaveLength(0);
     await button(mobile,'View restore details').click();
     const decision=mobile.getByRole('dialog').getByRole('listitem').filter({hasText:entry.label});
-    await expect(decision).toContainText('Kept Windows version');
+    await expect(decision).toContainText('You kept the Windows version');
     await capture(mobile,'mobile-restore-decision');
+  });
+});
+
+test('a restore which independently reaches the same record on Windows reports an identical record', async ({ page, browser, host }) => {
+  await withPendingRestore(page,browser,host,async (mobile,bridge)=>{
+    await page.evaluate(async e=>{
+      const {client}=await import('/client.js');
+      await client.request('PUT','/api/restore/'+e.id,{entry:e,baseVersion:2,mutationId:crypto.randomUUID()});
+    },entry);
+    bridge.setOnline(true);
+    await sync(mobile);
+    await expect.poll(async ()=>(await state(mobile)).lastRestore?.alreadyOnWindows).toBe(1);
+    await mobile.reload();
+    await expect(mobile.locator('.cx-restore-status')).toContainText('1 identical record was already on Windows.');
+    const receipt=(await state(mobile)).lastRestore;
+    expect(receipt.acknowledged).toBe(0);
+    expect(receipt.keptWindows).toBe(0);
+    await button(mobile,'View restore details').click();
+    const decision=mobile.getByRole('dialog').getByRole('listitem').filter({hasText:entry.label});
+    await expect(decision).toContainText('Already on Windows (identical)');
+    expect((await ledgerState(page)).entries.map(e=>[e.label,e.amountCents,e.version])).toEqual([[entry.label,entry.amountCents,3]]);
   });
 });
 
@@ -99,7 +126,7 @@ test('pending work from an earlier computer can be exported without applying it 
       await connections(mobile);
       await expect(mobile.getByRole('dialog')).toContainText('This pairing has a new identity');
       expect((await state(mobile)).workspaceId).toBe(before.workspaceId);
-      await button(mobile.getByRole('dialog'),'Export recovery file').click();
+      await button(mobile.getByRole('dialog'),'Export detailed recovery file').click();
       await expect.poll(()=>bridge.exports.length).toBe(1);
       await button(mobile,'Review new pairing').click();
       await button(mobile,'Unpair and continue').click();
@@ -113,7 +140,14 @@ test('pending work from an earlier computer can be exported without applying it 
       await connections(mobile);
       const older=mobile.locator('.cx-card').filter({hasText:'Ledger recovery'});
       await older.getByRole('button',{name:'Open recovery options'}).last().click();
-      await button(mobile,'Export recovery file').click();
+      const changes=mobile.getByRole('list',{name:'Waiting changes'});
+      await expect(changes).toContainText('Delete '+entry.label);
+      await expect(changes).toContainText('$19.00');
+      await expect(changes).toContainText(entry.date);
+      await expect(changes).toContainText('Update savings plan');
+      await expect(changes).toContainText('4,100');
+      await expect(button(mobile,'Export portable backup')).toBeVisible();
+      await button(mobile,'Export detailed recovery file').click();
       await expect.poll(()=>bridge.exports.length).toBe(2);
       for (const file of bridge.exports) {
         const saved=JSON.parse(file.text);

@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {bulkSelectable,categoryHistory,copyMapping,layoutSignature,parseMoney,parseDate,parseCSV,mapTable,parseOFX,prepareImport,pdfTable,readDelimited,decodeStatement,mappingError,suggestCategory} from '../web/statement-parser.js';
 import {receiptStatus} from '../web/imports.js';
 import {reviewPlaidRows} from '../web/plaid.js';
+import {createHash} from 'node:crypto';
+import {deletionMatches,digest,statementMatch} from '../web/statement-parser.js';
 
 test('CSV preamble, delimiter detection, multiline quoting, and exact money cents',()=>{
   const table = parseCSV('\uFEFFChecking 1234\r\nDate;Description;Amount\r\n12/01/2026;"A, ""tea""\r\nshop";"($1,014.09)"\r\n');
@@ -187,4 +189,95 @@ test('file and Plaid previews skip manual deletions and conflicts, and offer an 
   assert.deepEqual(file.filter(bulkSelectable).map(row=>row.id),[undone.id]);
   assert.deepEqual(bank.map(row=>row.locked),[true,true,false]);
   assert.equal(bank[2].entry.id,undone.id);
+});
+
+const readRows = text=>mapTable(parseCSV(text)).records;
+const date = '2026-12-01';
+const csvSource = 'Date,Description,Amount,Account ID,Transaction ID,Institution\n';
+const expense = {date,kind:'expense',amountCents:470,label:'Tea room'};
+
+test('source fingerprints use the host format, preserve non-ASCII letters and spaces, and ignore review edits',async()=>{
+  const row = {...expense,label:'\tTEA  CAFÉ\n\u00a0X\u00a0\r'};
+  const expected = createHash('sha256').update('2026-12-01\nexpense\n470\ntea cafÉ \u00a0x\u00a0','utf8').digest('hex');
+  assert.equal(await statementMatch(row),expected);
+  const [source] = await prepareImport(readRows('Date,Description,Amount\n'+date+',Tea ROOM,-4.70'),[],'A');
+  const edited = {...source,label:'Gift for Tina',amountCents:450,kind:'income',date:'2026-12-02'};
+  const corrected = await deletionMatches({pendingDeletedEntries:[edited]});
+  assert.equal(corrected[source.id],await statementMatch(expense));
+  const [overlap]=await prepareImport(readRows('Date,Description,Amount\n'+date+',tea room,-4.70'),[],'B',{
+    manuallyDeletedIds:[source.id],pendingDeletedEntries:[edited]
+  });
+  assert.notEqual(overlap.id,source.id);
+  assert.ok(overlap.possibleRemoval && !overlap.selected && !bulkSelectable(overlap));
+  assert.ok(!overlap.removed); // A distinct, real purchase may be selected individually.
+  const [liveOverlap]=await prepareImport(readRows('Date,Description,Amount\n'+date+',tea room,-4.70'),[edited],'B');
+  assert.ok(liveOverlap.possible && !liveOverlap.selected);
+});
+
+test('account-scoped CSV bank references survive reordering and preserve earlier exact-file identities',async()=>{
+  const raw = date+',Tea room,-4.70,Checking-01943,Ref-123,Example Bank';
+  const original = readRows(csvSource+raw), first=(await prepareImport(original,[],'old'))[0];
+  for (const alias of ['FITID','Reference ID','Transaction ID']) {
+    const rows=readRows(csvSource.replace('Transaction ID',alias)+date+',Bus,-2.00,Checking-01943,Ref-122,Example Bank\n'+raw);
+    const [,overlap]=await prepareImport(rows,[],'different',{manuallyDeletedIds:[first.id],deletedImportMatches:{[first.id]:first.statementMatch}});
+    assert.equal(overlap.id,first.id);assert.ok(overlap.removed && !overlap.selected);
+    const [,restored]=await prepareImport(rows,[],'different',{undoRestorableIds:{[first.id]:2},deletedImportMatches:{[first.id]:first.statementMatch}});
+    assert.equal(restored.id,first.id);assert.ok(restored.selected);
+  }
+  const legacy='imp-'+(await digest('old:row:2')).slice(0,40);
+  assert.notEqual(legacy,first.id);
+  const [present]=await prepareImport(original,[{...expense,id:legacy,label:'Manually renamed'}],'old');
+  const [removed]=await prepareImport(original,[],'old',{manuallyDeletedIds:[legacy]});
+  const [undone]=await prepareImport(original,[],'old',{undoRestorableIds:{[legacy]:2}});
+  assert.ok(present.already);assert.ok(removed.removed);assert.ok(undone.selected);
+  assert.ok([present,removed,undone].every(item=>item.id===legacy));
+  const [otherAccount]=await prepareImport(readRows(csvSource+raw.replace('01943','01944')),[],'old');
+  const [otherBank]=await prepareImport(readRows(csvSource+raw.replace('Example Bank','Another Bank')),[],'old');
+  assert.notEqual(first.id,otherAccount.id);assert.notEqual(first.id,otherBank.id);
+});
+
+test('missing scope or reference, generic account names, and masked account numbers fall back to file identity',async()=>{
+  for(const [acct,ref] of [['','x123'],['Checking','x123'],['xxxx 1234','x123'],['Checking-12345',''],['Checking-12345','N/A']]){
+    const rows=readRows(csvSource+date+',Shop,-4.70,'+acct+','+ref+',');
+    const [a]=await prepareImport(rows,[],'A'), [b]=await prepareImport(rows,[],'B');
+    assert.notEqual(a.id,b.id);
+    assert.equal(a.statementMatch,b.statementMatch);
+  }
+});
+
+test('one prior manual deletion does not suppress every identical purchase or double-count exact or undoable rows',async()=>{
+  const rows=readRows('Date,Description,Amount\n'+Array(4).fill(date+',Tea room,-4.70').join('\n'));
+  const originals=await prepareImport(rows,[],'A'), [a,b,c]=originals;
+  const states={manuallyDeletedIds:[a.id],deletedImportMatches:{[a.id]:a.statementMatch},undoRestorableIds:{[c.id]:2}};
+  const same=await prepareImport(rows,[b],'A',states);
+  assert.deepEqual(same.map(r=>[r.removed,r.already,r.possibleRemoval,r.selected]),[
+    [true,false,false,false],[false,true,false,false],[false,false,false,true],[false,false,false,true]
+  ]);
+  const other=await prepareImport(rows,[b],'B',states);
+  assert.equal(other.filter(r=>r.possibleRemoval).length,1);
+  assert.equal(other.filter(r=>r.possible).length,1);
+  assert.equal(other.filter(bulkSelectable).length,2);
+});
+
+test('reused bank references never hide a distinct CSV or OFX purchase; conflicting fields are reviewable',async()=>{
+  const csv=csvSource+date+',Coffee,-4,Checking-01943,nonunique,Bank\n'+date+',Sandwich,-9,Checking-01943,nonunique,Bank';
+  const ofxDoc='<OFX>'+ofx('001','same')+ofx('001','same').replace('A &amp; B','Other shop')+'</OFX>';
+  for(const records of [readRows(csv),parseOFX(ofxDoc).records]) {
+    const previous=(await prepareImport(records.slice(0,1),[],'another file'))[0];
+    const fresh=await prepareImport(records,[],'file');
+    assert.notEqual(fresh[0].id,fresh[1].id);
+    assert.ok(fresh.every(r=>r.ambiguousId && !r.selected && !r.already));
+    const againstOld=await prepareImport(records,[previous],'file');
+    assert.ok(againstOld[0].already && againstOld[1].ambiguousId && !againstOld[1].already);
+    const [collision]=await prepareImport(records.slice(1),[previous],'another period');
+    assert.ok(collision.ambiguousId && !collision.selected);
+    const reread=await prepareImport(records,[{...fresh[1],label:'Edited item'}],'file');
+    assert.ok(reread[1].already);assert.ok(!reread[0].already);
+  }
+});
+
+test('plain card payment at a merchant is eligible while a credit-card repayment is flagged',async()=>{
+  const rows=readRows('Date,Description,Amount,Type\n'+date+',Tea room,-4.70,Card Payment\n'+date+',Card balance,-35.00,Credit Card Payment');
+  const [purchase,payment]=await prepareImport(rows,[],'card');
+  assert.ok(purchase.selected && !purchase.transfer);assert.ok(!payment.selected && payment.transfer);
 });

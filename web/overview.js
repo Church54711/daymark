@@ -1,6 +1,7 @@
 import {
   icon,
   cat,
+  chartSwatches,
   categories,
   esc,
   money,
@@ -90,6 +91,7 @@ function spending(rows, excludeHousing) {
     );
   const radius = 76,
     length = 2 * Math.PI * radius;
+  const swatches = chartSwatches(groups.map(([key]) => key));
   let offset = 0;
   const segments = groups
     .map(([key, amount]) => {
@@ -99,7 +101,7 @@ function spending(rows, excludeHousing) {
         '<circle cx="90" cy="90" r="' +
         radius +
         '" fill="none" stroke="' +
-        cat(key)[1] +
+        swatches.get(key) +
         '" stroke-width="22" stroke-dasharray="' +
         Math.max(0.01, fraction - gap) +
         " " +
@@ -121,7 +123,7 @@ function spending(rows, excludeHousing) {
     '<button class="legend-row" data-category="' +
     esc(key) +
     '"><i style="--dot:' +
-    cat(key)[1] +
+    swatches.get(key) +
     '"></i><span>' +
     esc(cat(key)[0]) +
     "</span><b>" +

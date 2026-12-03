@@ -1,4 +1,4 @@
-import { bulkSelectable, categoryHistory, copyMapping, decodeStatement, digest, layoutSignature, mapTable,
+import { bulkSelectable, categoryHistory, copyMapping, decodeStatement, deletionMatches, digest, layoutSignature, mapTable,
   mappingError, parseCSV, parseDate, parseMoney, parseOFX, prepareImport, readPDF, suggestCategory } from './statement-parser.js';
 import { cat, expenseCategoryKeys, expenseCategoryName } from './ledger-ui.js';
 
@@ -85,6 +85,7 @@ export async function openImport({client,onDone,openDialog,closeDialog,receiptOn
   message.setAttribute('role','status');
   let current, page = 0, busy = false, stage = 'choose';
   let rows = [], rejected = [], categories = [], merchantHint, receiptArea, successReceiptID;
+  let manualDeletionMatches = Object.create(null);
   openDialog(receiptOnly ? 'Import receipt' : 'Import a statement', panel, {wide:!receiptOnly});
   const unsubscribe = client.subscribe(state=>{ if (receiptArea) renderReceipt(state); });
   panel.closest('dialog')?.addEventListener('close',unsubscribe,{once:true});
@@ -272,13 +273,24 @@ export async function openImport({client,onDone,openDialog,closeDialog,receiptOn
     }
     updateSample();
   }
-  async function prepare() {
+  async function prepare({preserveEdits=false} = {}) {
     const result = current.direct || mapTable(current.table);
     rejected = [...(current.table?.rejected || []),...result.rejected];
-    const {entries,plan,manuallyDeletedIds,blockedEntryIds} = client.snapshot();
+    const state = client.snapshot(), {entries,plan} = state;
     merchantHint = categoryHistory(entries);
-    categories = [...expenseCategoryKeys(entries,plan),'income'].map(key=>[key,cat(key)[0]]);
-    rows = await prepareImport(result.records,entries,current.fileDigest,{history:merchantHint,manuallyDeletedIds,blockedEntryIds});
+    const previousRows = preserveEdits ? new Map(rows.map(row=>[row.line,row])) : null;
+    manualDeletionMatches = await deletionMatches(state);
+    rows = await prepareImport(result.records,entries,current.fileDigest,{...state,history:merchantHint,manualDeletionMatches});
+    if (previousRows) {
+      for (const row of rows) {
+        const prior = previousRows.get(row.line);
+        if (!prior || row.already || row.removed || row.blocked) continue;
+        for (const key of ['label','date','kind','amountCents','category']) row[key]=prior[key];
+        row.selected = prior.selected && !row.possibleRemoval && (!row.possible || prior.possible) &&
+          (!row.ambiguousId || prior.ambiguousId);
+      }
+    }
+    categories = [...expenseCategoryKeys([...entries,...rows],plan),'income'].map(key=>[key,cat(key)[0]]);
     page = 0;
     if (panel.isConnected) {
       review();
@@ -306,6 +318,8 @@ export async function openImport({client,onDone,openDialog,closeDialog,receiptOn
     }
     const keptOut = rows.length - available.length;
     if (keptOut) panel.append(info(plural(keptOut,'transaction')+' excluded due to a prior removal or sync conflict.'));
+    if (available.some(x=>x.possibleRemoval)) panel.append(info('Some rows resemble transactions you removed. Select one individually if it is a separate purchase.'));
+    if (available.some(x=>x.ambiguousId)) panel.append(info('Some transactions share a bank reference. Check those rows individually against your statement.'));
     if (current.table?.format === 'pdf') panel.append(info('PDF preview includes recognized transaction lines only. Compare this list with your statement.'));
     panel.append(summary,list);
     const pages = Math.max(1,Math.ceil(rows.length/PER_PAGE));
@@ -363,6 +377,8 @@ export async function openImport({client,onDone,openDialog,closeDialog,receiptOn
       if (row.blocked) detail.textContent += ' · Sync conflict';
       else if (row.removed) detail.textContent += ' · Previously removed';
       else if (row.already) detail.textContent += ' · Already added';
+      else if (row.possibleRemoval) detail.textContent += ' · May match a removed transaction';
+      else if (row.ambiguousId) detail.textContent += ' · Reused bank reference';
       else if (row.possible) detail.textContent += ' · Possible duplicate';
       else if (row.transfer) detail.textContent += ' · Possible transfer';
       amount.textContent = (row.kind === 'income' ? '+' : '−') + fmt(row.amountCents);
@@ -443,8 +459,14 @@ export async function openImport({client,onDone,openDialog,closeDialog,receiptOn
         throw new Error('Edit or deselect “' + invalid.label.slice(0,45) + '”. Descriptions support 180 characters and amounts up to $1 trillion.');
       }
       showMessage('Adding ' + plural(selected.length,'transaction') + '…');
-      const entries = selected.map(({id,date,label,amountCents,kind,category})=>({id,date,label,amountCents,kind,category,note:''}));
-      const saved = await client.importEntries(entries,{name:current.name});
+      const entries = selected.map(({id,date,label,amountCents,kind,category,statementMatch})=>
+        ({id,date,label,amountCents,kind,category,statementMatch,note:''}));
+      const selectedMatches = new Set(entries.map(entry=>entry.statementMatch));
+      const latest = await deletionMatches(client.snapshot());
+      if (Object.entries(latest).some(([id,match])=>selectedMatches.has(match) && manualDeletionMatches[id]!==match)) {
+        await prepare({preserveEdits:true}); showMessage('A transaction was removed during review. Check the updated selection.'); return;
+      }
+      const saved = await client.importEntries(entries,{name:current.name,manualDeletionMatches});
       successReceiptID = saved ? client.snapshot().lastImport?.id : null;
       if (panel.isConnected) {
         reset('complete');
@@ -456,7 +478,11 @@ export async function openImport({client,onDone,openDialog,closeDialog,receiptOn
       }
       onDone?.(saved);
     } catch (err) {
-      if (panel.isConnected) {review();showMessage(err.message || 'The save failed. Retry to add the selection.');}
+      if (panel.isConnected && err.code==='IMPORT_DELETIONS_CHANGED') {
+        try { await client.refreshCache?.(); await prepare({preserveEdits:true}); }
+        catch { review(); }
+        showMessage('A transaction was removed during review. Check the updated selection.');
+      } else if (panel.isConnected) {review();showMessage(err.message || 'The save failed. Retry to add the selection.');}
     } finally { busy=false; }
   }
 }

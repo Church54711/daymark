@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {backupDue,makeBackup,pairingLink,parsePairing,previewBackup,readBackup,recoveryExport,restoreOutcome,transactionCSV} from '../web/connections-data.js';
+import {backupDue,formerLedgerTitle,makeBackup,pairingLink,parsePairing,previewBackup,readBackup,recoveryExport,recoveryPreview,restoreOutcome,transactionCSV} from '../web/connections-data.js';
 import qrCode from '../web/vendor/qrcode.js';
 
 const plan = {startingCents:-20, monthlyIncomeCents:100_000, monthlyExpenseCents:50_000,
@@ -43,6 +43,24 @@ test('restore preview preserves updates to current records and counts new entrie
   assert.equal(diff.changed,1);
   assert.equal(diff.planDiffers,true);
   assert.equal(previewBackup(backup,{entries:[coffee,second],plan}).fresh.length,0);
+});
+
+test('portable backups retain original statement matches across edits and exclude empty legacy values',()=>{
+  const statementMatch='ba74'.repeat(16);
+  const edited={...coffee,label:'Updated café label',amountCents:890,statementMatch};
+  const backup=makeBackup({entries:[edited],plan});
+  const restored=readBackup(JSON.stringify(backup));
+  assert.equal(restored.entries[0].statementMatch,statementMatch);
+  assert.equal(restored.entries[0].label,edited.label);
+  assert.equal(previewBackup(restored,{entries:[edited],plan}).changed,0);
+  for (const entry of [coffee,{...coffee,statementMatch:''}]) {
+    const restored=readBackup(JSON.stringify({...backup,entries:[entry]}));
+    assert.equal(Object.hasOwn(restored.entries[0],'statementMatch'),false);
+    assert.equal(previewBackup(restored,{entries:[{...coffee,statementMatch}],plan}).changed,0);
+  }
+  for (const invalid of [null,17,statementMatch.toUpperCase(),statementMatch+' ',statementMatch.slice(1)]) {
+    assert.throws(()=>readBackup(JSON.stringify({...backup,entries:[{...coffee,statementMatch:invalid}]})),/invalid statement match/);
+  }
 });
 
 test('validate the full backup before restoring any records',()=>{
@@ -115,6 +133,43 @@ test('restore confirmation belongs to those operations even if the ledger later 
   assert.match(restoreOutcome({...lost,keptWindows:0,changed:1},'windows',true),/superseded/);
   assert.match(restoreOutcome({...lost,keptWindows:0,conflicts:1},'windows',true),/awaiting a decision/);
   assert.match(restoreOutcome({...lost,keptWindows:0,queued:1},'android',false),/saved on this phone/);
+});
+
+test('automatic matches are distinct from confirmed writes and explicit conflict decisions',()=>{
+  const identical={total:1,acknowledged:0,alreadyOnWindows:1};
+  assert.equal(restoreOutcome(identical,'windows',true),'1 identical record was already on Windows.');
+  const mixed={total:4,acknowledged:1,alreadyOnWindows:2,keptWindows:1};
+  assert.equal(restoreOutcome(mixed,'android',true),'1 change confirmed on Windows. 2 identical records were already on Windows. You kept the Windows version for 1 change.');
+});
+
+test('former ledgers get human titles even if historic metadata only contains an address or machine ID',()=>{
+  assert.equal(formerLedgerTitle({label:'Tina’s office'}),'Former ledger · Tina’s office');
+  assert.equal(formerLedgerTitle({label:'Unpaired phone ledger'}),'Former phone ledger');
+  for(const label of [undefined,'https://192.168.1.11:4321','192.168.1.11:4321','DESKTOP-4K3V62N',
+    'android:abc:abc','f90c18b5-0000-48cc-8689-06c50b59a176','ledger-3963','Previous Windows ledger']) {
+    assert.equal(formerLedgerTitle({label,hostId:'ledger-3963'}),'Former Windows ledger');
+  }
+});
+
+test('phone recovery preview describes queued deletions, edits and plan updates and bounds the visible rows',()=>{
+  const archive={pendingOperations:[
+    {operation:'delete',before:coffee},
+    {operation:'plan',before:plan,value:{...plan,monthlyIncomeCents:410000}},
+    {operation:'update',before:coffee,value:{...coffee,amountCents:590}},
+    {operation:'restore',value:coffee},
+    {operation:'delete',id:'opaque-id',before:null},
+    {operation:'create',value:coffee},
+  ]};
+  const preview=recoveryPreview(archive);
+  assert.equal(preview.total,6);
+  assert.equal(preview.items.length,5);
+  assert.deepEqual(preview.items.map(x=>x.title),['Delete Coffee','Update savings plan','Edit Coffee','Restore Coffee','Delete transaction']);
+  assert.match(preview.items[0].detail,/Expense.*4.90.*2024-02-29/);
+  assert.match(preview.items[1].detail,/Monthly income.*4,100.00/);
+  assert.match(preview.items[2].detail,/4.90 to .*5.90/);
+  assert.equal(preview.items[4].detail,'Earlier transaction details unavailable');
+  assert.deepEqual(recoveryPreview({pendingOperations:[]}),{total:0,items:[]});
+  assert.equal(recoveryPreview({pendingOperations:archive.pendingOperations.slice(-1)}).items[0].title,'Add Coffee');
 });
 
 test('identity-specific recovery retains deletion intent and plan edits, with a separate portable export',()=>{

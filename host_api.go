@@ -224,6 +224,7 @@ func (h *financeHost) state(w http.ResponseWriter, device bool) {
 	entries := make([]ledgerEntry, 0, len(d.Entries))
 	tombstones := map[string]int64{}
 	undoTombstones := map[string]any{}
+	deletedImportMatches := map[string]string{}
 	for id, rec := range d.Entries {
 		if rec.Entry != nil {
 			entries = append(entries, *rec.Entry)
@@ -231,6 +232,8 @@ func (h *financeHost) state(w http.ResponseWriter, device bool) {
 			tombstones[id] = rec.Version
 			if rec.UndoDeletion {
 				undoTombstones[id] = map[string]any{"version": rec.Version, "mutationId": rec.MutationID}
+			} else if rec.DeletedImportMatch != "" {
+				deletedImportMatches[id] = rec.DeletedImportMatch
 			}
 		}
 	}
@@ -242,6 +245,8 @@ func (h *financeHost) state(w http.ResponseWriter, device bool) {
 	})
 	result := map[string]any{"hostId": d.HostID, "entries": entries, "plan": d.Plan, "planVersion": d.PlanVersion, "tombstones": tombstones, "supportsRecovery": true}
 	result["undoTombstones"] = undoTombstones
+	result["deletedImportMatches"] = deletedImportMatches
+	result["supportsPlanMutationIds"] = true
 	if device {
 		result["discovery"] = h.syncService.discovery()
 	}
@@ -299,8 +304,11 @@ func (h *financeHost) changeEntry(w http.ResponseWriter, r *http.Request, id str
 	rec, exists := d.Entries[id]
 	if in.Entry != nil {
 		in.Entry.Version = rec.Version
+		if rec.Entry != nil && *in.Base > 0 && (rec.Entry.StatementMatch != "" || importedEntryID(id)) {
+			in.Entry.StatementMatch = rec.Entry.sourceMatch()
+		}
 	}
-	retry := exists && *in.Base == rec.Version-1 && ((in.Entry == nil && rec.Entry == nil) || (in.Entry != nil && rec.Entry != nil && *in.Entry == *rec.Entry))
+	retry := exists && *in.Base == rec.Version-1 && ((in.Entry == nil && rec.Entry == nil) || (in.Entry != nil && rec.Entry != nil && in.Entry.samePayload(*rec.Entry)))
 	if retry {
 		if in.MutationID != "" && rec.MutationID != in.MutationID {
 			if in.UndoOf != "" {
@@ -323,11 +331,20 @@ func (h *financeHost) changeEntry(w http.ResponseWriter, r *http.Request, id str
 		return
 	}
 	v := rec.Version + 1
+	next := entryRecord{Entry: in.Entry, Version: v, MutationID: in.MutationID, UndoDeletion: in.UndoOf != ""}
 	if in.Entry != nil {
 		in.Entry.Version = v
+		switch {
+		case rec.DeletedImportMatch != "": // Restore the source identity from its tombstone.
+			in.Entry.StatementMatch = rec.DeletedImportMatch
+		case in.Entry.StatementMatch == "" && importedEntryID(id):
+			in.Entry.StatementMatch = in.Entry.sourceMatch()
+		}
+	} else if !next.UndoDeletion {
+		next.DeletedImportMatch = rec.Entry.sourceMatch()
 	}
 	d.Entries = maps.Clone(d.Entries)
-	d.Entries[id] = entryRecord{Entry: in.Entry, Version: v, MutationID: in.MutationID, UndoDeletion: in.UndoOf != ""}
+	d.Entries[id] = next
 	if err := h.store.save(d); err != nil {
 		saveFailure(w)
 		return
@@ -337,14 +354,19 @@ func (h *financeHost) changeEntry(w http.ResponseWriter, r *http.Request, id str
 
 func (h *financeHost) changePlan(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Plan json.RawMessage `json:"plan"`
-		Base *int64          `json:"baseVersion"`
+		Plan       json.RawMessage `json:"plan"`
+		Base       *int64          `json:"baseVersion"`
+		MutationID string          `json:"mutationId,omitempty"`
 	}
 	if !readHostJSON(w, r, &in) {
 		return
 	}
 	if in.Base == nil || *in.Base < 0 || len(in.Plan) == 0 || in.Plan[0] != '{' {
 		hostError(w, 400, "Supply the plan and its nonnegative baseVersion.")
+		return
+	}
+	if in.MutationID != "" && !validRecordID.MatchString(in.MutationID) {
+		hostError(w, 400, "Invalid plan mutation ID.")
 		return
 	}
 	h.store.mu.Lock()
@@ -371,8 +393,14 @@ func (h *financeHost) changePlan(w http.ResponseWriter, r *http.Request) {
 		hostError(w, 400, err.Error())
 		return
 	}
-	if d.PlanVersion > 0 && *in.Base == d.PlanVersion-1 && reflect.DeepEqual(next, d.Plan) {
-		versionResponse(w, d.PlanVersion)
+	retry := d.PlanVersion > 0 && *in.Base == d.PlanVersion-1
+	trackedCurrent := d.PlanVersion > 0 && in.MutationID != "" && *in.Base == d.PlanVersion
+	if (retry || trackedCurrent) && reflect.DeepEqual(next, d.Plan) {
+		if in.MutationID != "" && in.MutationID != d.PlanMutationID {
+			sendJSON(w, 200, map[string]any{"version": d.PlanVersion, "existing": true})
+		} else {
+			versionResponse(w, d.PlanVersion)
+		}
 		return
 	}
 	if *in.Base != d.PlanVersion {
@@ -380,6 +408,7 @@ func (h *financeHost) changePlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d.Plan = next
+	d.PlanMutationID = in.MutationID
 	d.PlanVersion++
 	if err := h.store.save(d); err != nil {
 		saveFailure(w)

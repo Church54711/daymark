@@ -64,7 +64,7 @@ func (h *financeHost) importEntries(w http.ResponseWriter, r *http.Request) {
 			receipt.Status, receipt.Version, receipt.Error = 400, 0, err.Error()
 		} else if rec, exists := d.Entries[entry.ID]; exists {
 			entry.Version = rec.Version
-			if rec.Version != 1 || rec.Entry == nil || *entry != *rec.Entry {
+			if rec.Version != 1 || rec.Entry == nil || !entry.samePayload(*rec.Entry) {
 				receipt.Status, receipt.Version, receipt.Deleted, receipt.Error = 409, rec.Version, rec.Entry == nil, "Another device changed this record. Review the latest version."
 			} else {
 				receipt.Existing = mutationID != "" && mutationID != rec.MutationID
@@ -75,6 +75,9 @@ func (h *financeHost) importEntries(w http.ResponseWriter, r *http.Request) {
 				changed = true
 			}
 			entry.Version = 1
+			if entry.StatementMatch == "" {
+				entry.StatementMatch = entry.sourceMatch()
+			}
 			d.Entries[entry.ID] = entryRecord{Entry: entry, Version: 1, MutationID: mutationID}
 		}
 		receipts = append(receipts, receipt)

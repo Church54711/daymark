@@ -34,6 +34,9 @@ func decodeLedger(encrypted []byte) (ledgerFile, error) {
 		if !validRecordID.MatchString(id) || rec.Version <= 0 || (rec.Entry != nil && (rec.Entry.Version != rec.Version || rec.Entry.validate(id) != nil)) {
 			return d, fmt.Errorf("%w: invalid saved entry", errDamagedLedger)
 		}
+		if rec.DeletedImportMatch != "" && (rec.Entry != nil || rec.UndoDeletion || !validStatementMatch.MatchString(rec.DeletedImportMatch)) {
+			return d, fmt.Errorf("%w: invalid deleted statement digest", errDamagedLedger)
+		}
 	}
 	return d, nil
 }

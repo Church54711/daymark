@@ -34,6 +34,7 @@ export function mountMonthlyBudgets(container,{client,notify,anchor}) {
   const first = anchor instanceof Date && Number.isFinite(+anchor) ? anchor : new Date();
   let month = localDate(first).slice(0,7), snapshot = client.snapshot();
   let original, pending = false, active = true, confirmKey = null, confirmLimit, knownCategories = "";
+  let targetsAtCreation = new Set();
   container.innerHTML = `<div class="bg-page"><section class="pl-card bg-tracking">
       <div class="bg-title"><div><h2>Monthly spending targets</h2><p>Targets repeat each month. Spending comes from your recorded expenses.</p></div>
       <label class="pl-field"><span>Budget month</span><input type="month" name="budgetMonth" required></label></div>
@@ -76,7 +77,9 @@ export function mountMonthlyBudgets(container,{client,notify,anchor}) {
     custom.required = !!adding;
     custom.disabled = !adding;
     const key = selectedCategory();
-    original = Object.hasOwn(snapshot.plan?.monthlyLimits || {},key) ? snapshot.plan.monthlyLimits[key] : undefined;
+    const limits = snapshot.plan?.monthlyLimits || {};
+    if (adding) targetsAtCreation = new Set(Object.keys(limits));
+    original = !adding && Object.hasOwn(limits,key) ? limits[key] : undefined;
     amount.value = original ? String(original / 100) : "";
     form.querySelector("h2").textContent = original ? "Edit category target" : "Set a category target";
     form.querySelector("[type=submit]").textContent = original ? "Update target" : "Set target";
@@ -129,6 +132,10 @@ export function mountMonthlyBudgets(container,{client,notify,anchor}) {
       showError("Choose another expense category name.");
       return;
     }
+    if (!custom.disabled && targetsAtCreation.has(key) && Object.hasOwn(client.snapshot().plan?.monthlyLimits || {},key)) {
+      showError("A monthly target already exists for " + cat(key)[0] + ". Choose the existing target to edit it.");
+      return;
+    }
     const cents = Math.round(amount.valueAsNumber * 100);
     void storeTarget(key,cents,original);
   };
@@ -139,6 +146,7 @@ export function mountMonthlyBudgets(container,{client,notify,anchor}) {
   custom.addEventListener("input", () => {
     // Typing the name of an existing target must not overwrite it silently.
     original = undefined;
+    showError("");
   });
   monthInput.onchange = () => {
     if (!monthInput.validity.valid || !monthInput.value) return;

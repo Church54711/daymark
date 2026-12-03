@@ -338,11 +338,12 @@ type plaidRow struct {
 
 func classifyPlaid(t plaidTransaction) (string, bool) {
 	p, d := t.Category.Primary, t.Category.Detailed
-	if strings.HasPrefix(p, "TRANSFER_") || strings.Contains(d, "CREDIT_CARD_PAYMENT") {
-		return "other", true
-	}
+	transfer := strings.HasPrefix(p, "TRANSFER_") || strings.Contains(d, "CREDIT_CARD_PAYMENT")
 	if t.Amount < 0 {
-		return "income", false
+		return "income", transfer
+	}
+	if transfer {
+		return "other", true
 	}
 	if strings.Contains(d, "COFFEE") || strings.Contains(d, "TEA_SHOP") {
 		return "coffee", false

@@ -482,8 +482,11 @@
 .bg-target progress::-webkit-progress-bar { background:var(--surface-sunken); }
 .bg-target progress::-webkit-progress-value { background:var(--accent); border-radius:inherit; }
 .bg-target progress::-moz-progress-bar { background:var(--accent); border-radius:inherit; }
-.bg-target[data-state=over] progress::-webkit-progress-value { background:var(--warning-text); }
-.bg-target[data-state=over] progress::-moz-progress-bar { background:var(--warning-text); }
+.bg-target[data-state=over] {
+  --over-target-fill:repeating-linear-gradient(125deg,var(--warning-text) 0 5px,var(--warning-bg) 5px 7px);
+}
+.bg-target[data-state=over] progress::-webkit-progress-value { background:var(--over-target-fill); }
+.bg-target[data-state=over] progress::-moz-progress-bar { background:var(--over-target-fill); }
 .bg-target p,.bg-confirm span { color:var(--muted); font-size:.82rem; margin:0; }
 .bg-row-actions,.bg-confirm { margin-top:.25rem; }
 .bg-row-actions button,.bg-confirm button { padding:.2rem .05rem; min-height:32px; font-size:.8rem; font-weight:650; color:var(--accent-text); text-decoration:underline; text-underline-offset:3px; }
