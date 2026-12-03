@@ -182,6 +182,12 @@ Section "Daymark"
     WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
     WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
     IfErrors registrationFailed
+    ${If} $Upgrade == 1
+        ; The icon paths stay the same on upgrade. Refresh these two shell items.
+        ; SHCNE_UPDATEITEM = 0x2000, SHCNF_PATHW = 5.
+        System::Call 'shell32::SHChangeNotify(i 0x2000, i 5, w "$INSTDIR\Daymark.exe", p 0)'
+        System::Call 'shell32::SHChangeNotify(i 0x2000, i 5, w "$SMPROGRAMS\Daymark.lnk", p 0)'
+    ${EndIf}
     Goto done
 
     stagingFailed:
